@@ -1,0 +1,14 @@
+[Unit]
+Description=Run restic backup
+
+[Timer]
+# Default: every day at 02:00. Overridden by BACKUP_SCHEDULE in
+# /etc/restic/restic.env via `sudo restic-backup schedule`.
+OnCalendar=*-*-* 02:00:00
+# Spread load a little
+RandomizedDelaySec=30min
+# Run missed backups after boot if the machine was off
+Persistent=true
+
+[Install]
+WantedBy=timers.target

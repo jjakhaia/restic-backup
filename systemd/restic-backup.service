@@ -1,0 +1,33 @@
+[Unit]
+Description=Restic backup
+Documentation=https://restic.readthedocs.io/
+Wants=network-online.target
+After=network-online.target
+# Do not edit this unit directly (upgrades via `install files` overwrite it).
+# To wait for a mounted backup disk, create a drop-in at
+# /etc/systemd/system/restic-backup.service.d/mounts.conf:
+#   [Unit]
+#   RequiresMountsFor=/backup
+
+[Service]
+Type=oneshot
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# Reads /etc/restic/restic.env itself
+ExecStart=/usr/local/bin/restic-backup run
+
+# Provides /var/cache/restic for RESTIC_CACHE_DIR
+CacheDirectory=restic
+
+# Be gentle with the system while backing up
+Nice=10
+IOSchedulingClass=idle
+CPUSchedulingPolicy=batch
+
+# Basic hardening (hooks needing host /tmp sockets or SUID binaries like sudo
+# should use runuser/su or override these in a systemd drop-in)
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
