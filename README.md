@@ -314,3 +314,49 @@ sudo restic-backup schedule
 ```
 
 The expression is checked with `systemd-analyze calendar` first. If `BACKUP_SCHEDULE` is empty, the drop-in is removed and the timer's default (02:00) is used.
+
+## Restoring
+
+`restic-backup` does not wrap `restic restore` in its own subcommand—use `restic-backup exec <args...>` to run `restic` with `/etc/restic/restic.env` (or `-config FILE` placed before `exec`) loaded and `--insecure-no-password` handled automatically. Unlike `run`, `exec` does not run `BEFORE_HOOKS`/`AFTER_HOOKS` or acquire `LOCK_FILE`.
+
+1. **Find the snapshot (or a specific date):** `restic restore` takes a snapshot ID or `latest` rather than a date directly. List snapshots (optionally filtered by a directory tag or date) to get the snapshot `ID` from the first column:
+
+   ```bash
+   sudo restic-backup exec snapshots
+   sudo restic-backup exec snapshots --tag example
+   sudo restic-backup exec snapshots --tag example | grep 2026-12-01
+   ```
+
+   Snapshots older than `KEEP_WITHIN` are pruned after backups unless kept by `KEEP_LAST`.
+
+2. **Browse files inside a snapshot (optional):**
+
+   ```bash
+   sudo restic-backup exec ls <snapshot-id>
+   sudo restic-backup exec ls latest --tag example
+   ```
+
+3. **Restore to a staging directory (recommended):**
+
+   ```bash
+   sudo restic-backup exec restore <snapshot-id> --target /tmp/restore
+   sudo restic-backup exec restore latest --tag example --target /tmp/restore
+   ```
+
+   Snapshots preserve full original paths, so `/var/www/example.com/...` is restored to `/tmp/restore/var/www/example.com/...`.
+
+4. **Restore a specific file or subdirectory:**
+
+   ```bash
+   sudo restic-backup exec restore <snapshot-id> --target /tmp/restore --include /var/www/example.com/config.php
+   ```
+
+5. **Restore in place (overwrites current files):**
+
+   ```bash
+   sudo restic-backup exec restore <snapshot-id> --target /
+   ```
+
+   Add `--dry-run` (restic `0.17+`) to preview changes before writing, or `--verify` to verify restored files after writing.
+
+On a fresh server without `restic-backup` installed, the repository is a standard restic repository: install `restic`, export `RESTIC_REPOSITORY` along with the password and provider variables from `restic.env`, and run `restic restore` directly.
