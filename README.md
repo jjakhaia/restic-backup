@@ -126,6 +126,104 @@ Repository encryption is **required by default** (`restic-backup` fails closed i
 
 To explicitly opt into an unencrypted repository (requires restic `0.17+`), set `RESTIC_INSECURE_NO_PASSWORD=true` in `/etc/restic/restic.env` (environment variables from the caller are ignored for security-policy flags).
 
+### Storage providers
+
+Every key in `/etc/restic/restic.env` is exported to `restic`, so you can configure any backend restic supports by replacing `RESTIC_REPOSITORY` and adding the provider's credential variables (commented templates for each provider are included in `/etc/restic/restic.env`).
+
+- Keep any external credential files (such as `gcs-key.json`, `rclone.conf`, SSH private keys, or password files) owned by `root` with `chmod 600`.
+- Run `sudo restic-backup init` once after pointing to a new, uninitialized repository. Provider credentials are automatically scrubbed from hook environments by default (see [Hooks](#hooks)).
+- For ad-hoc commands (`init`, `run`, `exec`) against an alternate provider config, pass `-config /path/to/other.env`. The installed systemd service runs a single configured env file.
+
+#### Local / mounted disk
+
+```bash
+RESTIC_REPOSITORY=/backup/restic
+```
+
+For external or removable disks, see the `RequiresMountsFor=/backup` drop-in note under [Exit codes & mounted disks / monitoring](#exit-codes--mounted-disks--monitoring).
+
+#### Amazon S3 & S3-compatible
+
+Works with Amazon S3 as well as MinIO, Cloudflare R2, Wasabi, DigitalOcean Spaces, Backblaze B2's S3-compatible API, Hetzner Object Storage, and other S3-compatible endpoints.
+
+Amazon S3:
+
+```bash
+RESTIC_REPOSITORY=s3:s3.amazonaws.com/bucket-name
+AWS_ACCESS_KEY_ID=your-access-key-id
+AWS_SECRET_ACCESS_KEY=your-secret-access-key
+AWS_DEFAULT_REGION=us-east-1
+```
+
+S3-compatible endpoint (for example MinIO, Cloudflare R2, Wasabi, Spaces, B2 S3 API, Hetzner):
+
+```bash
+RESTIC_REPOSITORY=s3:https://s3.example.com/bucket-name/prefix
+AWS_ACCESS_KEY_ID=your-access-key-id
+AWS_SECRET_ACCESS_KEY=your-secret-access-key
+AWS_DEFAULT_REGION=us-east-1 # e.g. auto for Cloudflare R2
+```
+
+#### Backblaze B2 (native)
+
+```bash
+RESTIC_REPOSITORY=b2:bucket-name:path/to/repo
+B2_ACCOUNT_ID=your-application-key-id
+B2_ACCOUNT_KEY=your-application-key
+```
+
+Restic recommends using Backblaze B2's S3-compatible API (configured via `s3:https://...` above) where possible instead of the legacy native `b2:` backend.
+
+#### SFTP (SSH / Hetzner Storage Box / NAS)
+
+```bash
+RESTIC_REPOSITORY=sftp:user@host:/path/to/repo
+# Or with a custom port and explicit absolute path:
+# RESTIC_REPOSITORY=sftp://user@host:2222//absolute/path
+```
+
+Because the service runs as `root` with `PrivateTmp=true` (which hides host `/tmp` SSH agent sockets), configure non-interactive SSH key authentication for `root`:
+
+1. Place the SSH private key on the host (`chmod 600`, owned by `root`) and configure host, port, user, and `IdentityFile` in `/root/.ssh/config`.
+2. Pre-populate `/root/.ssh/known_hosts` before enabling the timer by testing a connection as root (for example `sudo ssh user@host`) so unattended runs do not hang or fail on host-key verification.
+
+#### Restic REST server
+
+```bash
+RESTIC_REPOSITORY=rest:https://host:8000/repo-name/
+RESTIC_REST_USERNAME=your-username
+RESTIC_REST_PASSWORD=your-password
+```
+
+#### Google Cloud Storage (GCS)
+
+```bash
+RESTIC_REPOSITORY=gs:bucket-name:/prefix
+GOOGLE_PROJECT_ID=your-gcp-project-id
+GOOGLE_APPLICATION_CREDENTIALS=/etc/restic/gcs-key.json
+```
+
+#### Microsoft Azure Blob Storage
+
+```bash
+RESTIC_REPOSITORY=azure:container-name:/prefix
+AZURE_ACCOUNT_NAME=your-account-name
+AZURE_ACCOUNT_KEY=your-account-key
+# Or authenticate with a SAS token instead of AZURE_ACCOUNT_KEY:
+# AZURE_ACCOUNT_SAS=your-sas-token
+```
+
+#### rclone
+
+```bash
+RESTIC_REPOSITORY=rclone:remote-name:path/to/repo
+RCLONE_CONFIG=/etc/restic/rclone.conf
+# Optional if rclone.conf is encrypted:
+# RCLONE_CONFIG_PASS=your-rclone-config-password
+```
+
+Ensure the `rclone` binary is installed in a trusted system directory included in the service `PATH` (for example `/usr/local/bin/rclone` or `/usr/bin/rclone`).
+
 ### Hooks
 
 `BEFORE_HOOKS` and `AFTER_HOOKS` accept space-separated **absolute** paths to executable files (for example `BEFORE_HOOKS="/usr/local/bin/dump-db.sh /etc/restic/hooks/quiesce"`). Paths with spaces can be quoted or backslash-escaped (e.g., `BEFORE_HOOKS="'/opt/my hooks/pre.sh'"`); inline arguments/flags and relative paths are rejected. Every hook, its symlink target (if any), and every ancestor directory must not be group- or world-writable (except root-owned sticky higher ancestors such as `/tmp` for subdirectories), and must be owned by root when `restic-backup` runs as root. Hooks must be directly executable (e.g. `chmod 700` with a `#!/bin/sh` shebang for scripts).
