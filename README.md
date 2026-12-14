@@ -39,6 +39,7 @@ backup/
 ├── install.go                  # `install files`, `enable`, `schedule`
 ├── restic.go                   # `install restic` (GitHub download)
 ├── restic_key.go               # Embedded restic PGP release signing key
+├── install.sh                  # Quick download + SHA256-verified installer wrapper
 ├── config/
 │   └── restic.env              -> /etc/restic/          (embedded in the binary)
 └── systemd/
@@ -57,12 +58,75 @@ go test ./...
 
 ## Install
 
+### Quick install (GitHub Releases)
+
+With `curl`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/jjakhaia/restic-backup/main/install.sh | sudo sh
+```
+
+Or with `wget`:
+
+```bash
+wget -qO- https://raw.githubusercontent.com/jjakhaia/restic-backup/main/install.sh | sudo sh
+```
+
+`install.sh` detects `amd64` or `arm64`, downloads the release binary and `SHA256SUMS` into a temporary directory, verifies the SHA256 checksum, runs `restic-backup install`, and cleans up.
+
+To pin a specific release tag or upgrade an existing installation:
+
+```bash
+# Pin a release tag
+curl -fsSL https://raw.githubusercontent.com/jjakhaia/restic-backup/main/install.sh | sudo VERSION=<tag> sh
+
+# Upgrade binary and systemd units (leaves /etc/restic/restic.env untouched)
+curl -fsSL https://raw.githubusercontent.com/jjakhaia/restic-backup/main/install.sh | sudo sh -s -- install files
+```
+
+### Manual download (without piping to `sh`)
+
+Download the latest Linux release (`amd64` or `arm64`), verify its SHA256 checksum, and run the installer. To pin a specific release instead of the latest, replace `releases/latest/download` with `releases/download/<tag>`.
+
+With `curl`:
+
+```bash
+ARCH=$(uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
+BASE="https://github.com/jjakhaia/restic-backup/releases/latest/download"
+
+curl -fSL --proto '=https' --tlsv1.2 -o "restic-backup_linux_${ARCH}" "${BASE}/restic-backup_linux_${ARCH}"
+curl -fSL --proto '=https' --tlsv1.2 -o SHA256SUMS "${BASE}/SHA256SUMS"
+sha256sum --ignore-missing -c SHA256SUMS
+chmod +x "restic-backup_linux_${ARCH}"
+sudo "./restic-backup_linux_${ARCH}" install
+rm -f "restic-backup_linux_${ARCH}" SHA256SUMS
+```
+
+Or with `wget`:
+
+```bash
+ARCH=$(uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
+BASE="https://github.com/jjakhaia/restic-backup/releases/latest/download"
+
+wget --https-only -O "restic-backup_linux_${ARCH}" "${BASE}/restic-backup_linux_${ARCH}"
+wget --https-only -O SHA256SUMS "${BASE}/SHA256SUMS"
+sha256sum --ignore-missing -c SHA256SUMS
+chmod +x "restic-backup_linux_${ARCH}"
+sudo "./restic-backup_linux_${ARCH}" install
+rm -f "restic-backup_linux_${ARCH}" SHA256SUMS
+```
+
+Or, if you built the binary locally, copy it to the server and run `install`:
+
 ```bash
 scp restic-backup server:~/
-ssh server
+ssh server sudo ~/restic-backup install
+```
 
-sudo ~/restic-backup install                 # restic (if missing or < 0.17) + all files
-sudo nano /etc/restic/restic.env             # set BACKUP_DIRS, password, etc.
+### Configure and enable
+
+```bash
+sudo nano /etc/restic/restic.env             # set BACKUP_DIRS, password, storage provider, etc.
 sudo restic-backup init                      # initialize the repository once
 
 sudo systemctl start restic-backup.service   # test run
@@ -92,7 +156,7 @@ If `restic` `0.17+` is already in `PATH`, nothing happens. If `restic` is missin
 
 Each file is compared with what is already installed. `systemctl daemon-reload` and a timer restart (only if the timer is already running) happen only if a unit or the drop-in actually changed. Re-running it is safe.
 
-To upgrade, copy the new binary to the server and run `sudo ./restic-backup install files`.
+To upgrade, run `curl -fsSL https://raw.githubusercontent.com/jjakhaia/restic-backup/main/install.sh | sudo sh -s -- install files` (or download/copy the new binary and run `sudo ./restic-backup install files`).
 
 ### `enable`
 
