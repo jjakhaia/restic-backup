@@ -50,6 +50,30 @@ func TestInstallFileReportsChanges(t *testing.T) {
 			t.Errorf("step %d: changed = %v, want %v", i, changed, tc.changed)
 		}
 	}
+
+	// Symlink at dst must not be treated as unchanged and must be replaced by a regular file.
+	symTarget := filepath.Join(t.TempDir(), "target")
+	if err := os.WriteFile(symTarget, []byte("b"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symDst := filepath.Join(t.TempDir(), "unit-link")
+	if err := os.Symlink(symTarget, symDst); err != nil {
+		t.Fatal(err)
+	}
+	changed, err := installFile(symDst, []byte("b"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Error("expected symlink at dst to report changed=true and be replaced")
+	}
+	lfi, err := os.Lstat(symDst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !lfi.Mode().IsRegular() {
+		t.Errorf("expected regular file after installFile, got mode %v", lfi.Mode())
+	}
 }
 
 func TestFormatServiceUnit(t *testing.T) {
@@ -79,8 +103,19 @@ func TestFormatServiceUnit(t *testing.T) {
 		t.Errorf("got %s, want %s", got, want)
 	}
 
+	got, err = formatServiceUnit(tpl, `/etc/restic/it's $VAR\${OTHER}.env`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `ExecStart=/usr/local/bin/restic-backup -config "/etc/restic/it's $$VAR\\$${OTHER}.env" run`; !strings.Contains(string(got), want) {
+		t.Errorf("got %s, want %s", got, want)
+	}
+
 	if _, err := formatServiceUnit(tpl, "/etc/restic/bad\npath.env"); err == nil {
 		t.Error("expected error for config path with newline")
+	}
+	if _, err := formatServiceUnit(tpl, "/etc/restic/bad\x00path.env"); err == nil {
+		t.Error("expected error for config path with control character")
 	}
 }
 
@@ -142,8 +177,13 @@ func TestApplyScheduleTo(t *testing.T) {
 		t.Errorf("unexpected error for invalid schedule: %v", err)
 	}
 
-	// Newline in schedule is rejected by validateCalendar.
+	// Newline and leading-dash flags in schedule are rejected by validateCalendar.
 	if err := validateCalendar(context.Background(), "*-*-* 02:00:00\nExecStart=/bin/sh"); err == nil {
 		t.Error("expected newline rejection in validateCalendar")
+	}
+	for _, flag := range []string{"--version", "-h", " --help"} {
+		if err := validateCalendar(context.Background(), flag); err == nil {
+			t.Errorf("expected flag rejection in validateCalendar for %q", flag)
+		}
 	}
 }

@@ -56,10 +56,10 @@ go test ./...
 ## Install
 
 ```bash
-scp restic-backup server:/tmp/
+scp restic-backup server:~/
 ssh server
 
-sudo /tmp/restic-backup install              # restic (if missing or < 0.17) + all files
+sudo ~/restic-backup install                 # restic (if missing or < 0.17) + all files
 sudo nano /etc/restic/restic.env             # set BACKUP_DIRS, password, etc.
 sudo restic-backup init                      # initialize the repository once
 
@@ -74,9 +74,9 @@ Use `restic-backup exec <args...>` to run ad-hoc repository commands (e.g. `sudo
 
 If `restic` `0.17+` is already in `PATH`, nothing happens. If `restic` is missing or older than `0.17` (common on distro packages when `--insecure-no-password` is used), it:
 
-1. finds the latest release on GitHub
+1. finds the latest release on GitHub (or uses `RESTIC_VERSION`, e.g. `0.18.1`, if set)
 2. downloads `restic_<version>_linux_<arch>.bz2` for the architecture the binary was built for
-3. checks the download against the release's `SHA256SUMS` file
+3. verifies the download against `RESTIC_SHA256` (if set, requires `RESTIC_VERSION`), or downloads `SHA256SUMS` (optionally verifying its `SHA256SUMS.asc` GPG signature via `gpgv` when `RESTIC_GPG_KEYRING` is set to a trusted keyring path)
 4. unpacks it to `/usr/local/bin/restic` and verifies `restic version`
 
 ### `install files`
@@ -104,9 +104,11 @@ To upgrade, copy the new binary to the server and run `sudo ./restic-backup inst
 | `KEEP_WITHIN` | Forget snapshots older than this | `30d` |
 | `KEEP_LAST` | Always keep at least this many recent snapshots per path (`0` disables) | `1` |
 | `BACKUP_SCHEDULE` | Timer schedule (`OnCalendar` syntax), applied by `schedule` | `*-*-* 02:00:00` |
-| `BEFORE_HOOKS` | Space-separated executable paths to run before backups | *(none)* |
-| `AFTER_HOOKS` | Space-separated executable paths to run after backups | *(none)* |
-| `LOCK_FILE` | Overlap lock file path (`none` disables locking) | per-repo in `/run` |
+| `BEFORE_HOOKS` | Space-separated absolute executable paths to run before backups | *(none)* |
+| `AFTER_HOOKS` | Space-separated absolute executable paths to run after backups | *(none)* |
+| `HOOK_INHERIT_SECRETS` | Pass password/cloud secret env vars to hooks (`true`/`false`) | `false` |
+| `RESTIC_INSECURE_NO_PASSWORD` | Explicitly allow unencrypted repositories (`true`/`false`) | `false` |
+| `LOCK_FILE` | Overlap lock file path (`none` disables locking) | per-repo in `/run/restic-backup` |
 
 ```bash
 BACKUP_DIRS="/var/www/example.com:example /var/www/other.example.com/public:other /etc"
@@ -114,11 +116,15 @@ BACKUP_DIRS="/var/www/example.com:example /var/www/other.example.com/public:othe
 
 ### Encryption
 
-If none of `RESTIC_PASSWORD`, `RESTIC_PASSWORD_FILE`, or `RESTIC_PASSWORD_COMMAND` are set, `restic-backup` passes `--insecure-no-password` (requires restic `0.17+`). Set any of those variables in `/etc/restic/restic.env` (for example `RESTIC_PASSWORD_FILE=/etc/restic/password` with `chmod 600`) to use an encrypted repository instead.
+Repository encryption is **required by default** (`restic-backup` fails closed if none of `RESTIC_PASSWORD`, `RESTIC_PASSWORD_FILE`, or `RESTIC_PASSWORD_COMMAND` are set). Set one of those variables in `/etc/restic/restic.env` (for example `RESTIC_PASSWORD_FILE=/etc/restic/password` with `chmod 600` owned by root; `/etc/restic/restic.env` itself must also be `0600` and owned by root).
+
+To explicitly opt into an unencrypted repository (requires restic `0.17+`), set `RESTIC_INSECURE_NO_PASSWORD=true` in `/etc/restic/restic.env`.
 
 ### Hooks
 
-`BEFORE_HOOKS` and `AFTER_HOOKS` accept space-separated paths to executable files (for example `BEFORE_HOOKS="/usr/local/bin/dump-db.sh /etc/restic/hooks/quiesce"`). Paths with spaces can be quoted or backslash-escaped (e.g., `BEFORE_HOOKS="'/opt/my hooks/pre.sh'"`); inline arguments/flags are not supported and are rejected. Every hook receives all configured environment variables from `restic.env` and must be directly executable (e.g. `chmod +x` with a `#!/bin/sh` shebang for scripts).
+`BEFORE_HOOKS` and `AFTER_HOOKS` accept space-separated **absolute** paths to executable files (for example `BEFORE_HOOKS="/usr/local/bin/dump-db.sh /etc/restic/hooks/quiesce"`). Paths with spaces can be quoted or backslash-escaped (e.g., `BEFORE_HOOKS="'/opt/my hooks/pre.sh'"`); inline arguments/flags and relative paths are rejected. Every hook and its parent directory must not be group- or world-writable, and must be owned by root when `restic-backup` runs as root. Hooks must be directly executable (e.g. `chmod 700` with a `#!/bin/sh` shebang for scripts).
+
+Sensitive credential variables (such as `RESTIC_PASSWORD*`, `AWS_*`, `B2_*`, `AZURE_*`, `GITHUB_TOKEN`, and variables ending in `_PASSWORD`, `_SECRET`, `_SECRET_KEY`, `_TOKEN`, `_API_KEY`, or `_PRIVATE_KEY`) are scrubbed from hook environments by default. Set `HOOK_INHERIT_SECRETS=true` if a hook needs them.
 
 - **`BEFORE_HOOKS`**: Run sequentially before any directory is backed up. If a before hook fails, the run aborts immediately—remaining before hooks, backups, retention, and `AFTER_HOOKS` are skipped.
 - **`AFTER_HOOKS`**: Run sequentially at the end of the run whenever `BEFORE_HOOKS` succeeded, even if a backup, `forget`, or `snapshots` step failed (including on `SIGINT`/`SIGTERM`, using a 30s cleanup timeout). Each after hook receives `BACKUP_STATUS` set to `ok`, `warning` (partial backup with restic exit code 3), or `failed`. If an after hook fails, the error is logged and remaining `AFTER_HOOKS` still run.

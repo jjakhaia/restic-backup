@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -146,5 +150,93 @@ func TestDownloadSizeLimit(t *testing.T) {
 
 	if _, err := downloadWithClientLimit(context.Background(), client, "https://example.test/bin", 9); err == nil {
 		t.Error("expected error when response exceeds size limit")
+	}
+	if _, err := downloadWithClientLimit(context.Background(), client, "http://example.test/bin", 10); err == nil {
+		t.Error("expected error for non-HTTPS URL")
+	}
+}
+
+func TestValidateResticTagAndRedirects(t *testing.T) {
+	for _, valid := range []string{"v0.17.0", "v0.18.1", "v1.0.0"} {
+		if got, err := validateResticTag(valid); err != nil || got != valid {
+			t.Errorf("validateResticTag(%q) = (%q, %v)", valid, got, err)
+		}
+	}
+	for _, invalid := range []string{"0.18.0", "v0.16.4", "v0.18.0-rc1", "../v0.18.0", "v0.18.0/extra", ""} {
+		if _, err := validateResticTag(invalid); err == nil {
+			t.Errorf("expected validateResticTag(%q) to fail", invalid)
+		}
+	}
+
+	// Redirect to non-GitHub host, http://, wrong repo, or invalid tag must fail.
+	for _, loc := range []string{
+		"http://github.com/restic/restic/releases/tag/v0.18.0",
+		"https://evil.example/restic/restic/releases/tag/v0.18.0",
+		"https://github.com/evil/restic/releases/tag/v0.18.0",
+		"https://github.com/restic/restic/releases/tag/v0.16.0",
+		"https://github.com/restic/restic/releases/tag/v0.18.0/../../bad",
+	} {
+		client := newTestClient(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", loc)
+			w.WriteHeader(http.StatusFound)
+		})
+		if _, err := latestResticTagFromRedirect(context.Background(), client, resticLatestPage); err == nil {
+			t.Errorf("expected redirect location %q to be rejected", loc)
+		}
+	}
+
+	// API returning invalid/traversal/downgrade tag_name must fail.
+	for _, payload := range []string{`{"tag_name":"v0.16.4"}`, `{"tag_name":"../v0.18.0"}`, `{"tag_name":"v0.18.0-rc1"}`} {
+		client := newTestClient(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(payload))
+		})
+		if _, err := latestResticTagFromAPI(context.Background(), client, "https://example.test/api"); err == nil {
+			t.Errorf("expected API payload %s to be rejected", payload)
+		}
+	}
+
+	// checkHTTPSRedirect rejects http:// downgrade and strips Authorization off api.github.com.
+	httpReq, _ := http.NewRequest(http.MethodGet, "http://objects.githubusercontent.com/file", nil)
+	if err := checkHTTPSRedirect(httpReq, []*http.Request{{}}); err == nil {
+		t.Error("expected checkHTTPSRedirect to reject http:// redirect")
+	}
+
+	httpsReq, _ := http.NewRequest(http.MethodGet, "https://objects.githubusercontent.com/file", nil)
+	httpsReq.Header.Set("Authorization", "Bearer secret")
+	if err := checkHTTPSRedirect(httpsReq, []*http.Request{{}}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := httpsReq.Header.Get("Authorization"); got != "" {
+		t.Errorf("expected Authorization header stripped on non-API host, got %q", got)
+	}
+
+	apiReq := &http.Request{URL: &url.URL{Scheme: "https", Host: "api.github.com"}, Header: http.Header{"Authorization": {"Bearer keep"}}}
+	if err := checkHTTPSRedirect(apiReq, []*http.Request{{}}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := apiReq.Header.Get("Authorization"); got != "Bearer keep" {
+		t.Errorf("expected Authorization kept for api.github.com, got %q", got)
+	}
+}
+
+func TestVerifySHA256Hex(t *testing.T) {
+	data := []byte("restic-binary")
+	sum := sha256.Sum256(data)
+	hexSum := hex.EncodeToString(sum[:])
+
+	if err := verifySHA256Hex(data, hexSum, "restic"); err != nil {
+		t.Errorf("lowercase hex failed: %v", err)
+	}
+	if err := verifySHA256Hex(data, strings.ToUpper(hexSum), "restic"); err != nil {
+		t.Errorf("uppercase hex failed: %v", err)
+	}
+	if err := verifySHA256Hex(data, "abcd", "restic"); err == nil {
+		t.Error("expected wrong-length hex to fail")
+	}
+	if err := verifySHA256Hex(data, "zzzz", "restic"); err == nil {
+		t.Error("expected invalid hex to fail")
+	}
+	if err := verifySHA256Hex([]byte("tampered"), hexSum, "restic"); err == nil {
+		t.Error("expected mismatch to fail")
 	}
 }

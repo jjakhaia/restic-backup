@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 //go:embed config/restic.env systemd/restic-backup.service systemd/restic-backup.timer
@@ -91,7 +92,10 @@ func installFiles(ctx context.Context, configPath string) error {
 	if err := os.MkdirAll(filepath.Dir(absConfig), 0o700); err != nil {
 		return err
 	}
-	if _, err := os.Stat(absConfig); err == nil {
+	if fi, err := os.Stat(absConfig); err == nil {
+		if err := checkConfigFileInfo(absConfig, fi, os.Geteuid()); err != nil {
+			return err
+		}
 		fmt.Println("    kept     ", absConfig)
 	} else if errors.Is(err, os.ErrNotExist) {
 		env, err := assets.ReadFile("config/restic.env")
@@ -146,8 +150,10 @@ func formatServiceUnit(template []byte, configPath string) ([]byte, error) {
 	if configPath == defaultConfigPath {
 		return template, nil
 	}
-	if strings.ContainsAny(configPath, "\r\n") {
-		return nil, fmt.Errorf("invalid config path %q: contains newline", configPath)
+	for i := 0; i < len(configPath); i++ {
+		if c := configPath[i]; c < 0x20 || c == 0x7f {
+			return nil, fmt.Errorf("invalid config path %q: contains control character", configPath)
+		}
 	}
 	needle := binPath + " run"
 	src := string(template)
@@ -160,7 +166,8 @@ func formatServiceUnit(template []byte, configPath string) ([]byte, error) {
 
 func systemdQuote(s string) string {
 	escaped := strings.ReplaceAll(s, "%", "%%")
-	if !strings.ContainsAny(s, " \t\"\\;%") {
+	escaped = strings.ReplaceAll(escaped, "$", "$$")
+	if !strings.ContainsAny(s, " \t\"'\\;%$") {
 		return escaped
 	}
 	escaped = strings.ReplaceAll(escaped, `\`, `\\`)
@@ -216,7 +223,10 @@ func validateCalendar(ctx context.Context, schedule string) error {
 	if strings.ContainsAny(schedule, "\r\n") {
 		return fmt.Errorf("invalid BACKUP_SCHEDULE %q: contains newline", schedule)
 	}
-	out, err := exec.CommandContext(ctx, "systemd-analyze", "calendar", schedule).CombinedOutput()
+	if strings.HasPrefix(strings.TrimSpace(schedule), "-") {
+		return fmt.Errorf("invalid BACKUP_SCHEDULE %q: must not start with '-'", schedule)
+	}
+	out, err := exec.CommandContext(ctx, "systemd-analyze", "calendar", "--", schedule).CombinedOutput()
 	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
 			return fmt.Errorf("systemd-analyze not found in PATH: %w", err)
@@ -256,10 +266,18 @@ func systemctl(ctx context.Context, args ...string) error {
 // content or mode differs. It writes to a temp file and renames it, so a
 // running binary at dst is not disturbed. It reports whether dst changed.
 func installFile(dst string, data []byte, mode os.FileMode) (bool, error) {
-	if old, err := os.ReadFile(dst); err == nil && bytes.Equal(old, data) {
-		if fi, err := os.Stat(dst); err == nil && fi.Mode().Perm() == mode {
-			fmt.Println("    unchanged", dst)
-			return false, nil
+	if fi, err := os.Lstat(dst); err == nil && fi.Mode().IsRegular() && fi.Mode().Perm() == mode {
+		ownerOK := true
+		if os.Geteuid() == 0 {
+			if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+				ownerOK = st.Uid == 0
+			}
+		}
+		if ownerOK {
+			if old, err := os.ReadFile(dst); err == nil && bytes.Equal(old, data) {
+				fmt.Println("    unchanged", dst)
+				return false, nil
+			}
 		}
 	}
 
@@ -277,10 +295,11 @@ func installFile(dst string, data []byte, mode os.FileMode) (bool, error) {
 		tmp.Close()
 		return false, err
 	}
-	if err := tmp.Close(); err != nil {
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
 		return false, err
 	}
-	if err := os.Chmod(tmp.Name(), mode); err != nil {
+	if err := tmp.Close(); err != nil {
 		return false, err
 	}
 	if err := os.Rename(tmp.Name(), dst); err != nil {

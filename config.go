@@ -7,12 +7,33 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 )
 
 const defaultConfigPath = "/etc/restic/restic.env"
 
 // Config holds all KEY=VALUE pairs from the env file.
 type Config map[string]string
+
+// checkConfigFileInfo verifies that path is a regular file with no group/world
+// permissions and safe ownership for euid.
+func checkConfigFileInfo(path string, fi os.FileInfo, euid int) error {
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("%s: config must be a regular file", path)
+	}
+	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+		return fmt.Errorf("%s has insecure permissions %04o (run: chmod 600 %s)", path, perm, path)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		if euid == 0 && st.Uid != 0 {
+			return fmt.Errorf("%s must be owned by root (uid 0, got uid %d)", path, st.Uid)
+		}
+		if euid != 0 && st.Uid != uint32(euid) && st.Uid != 0 {
+			return fmt.Errorf("%s must be owned by uid %d or root (got uid %d)", path, euid, st.Uid)
+		}
+	}
+	return nil
+}
 
 // loadConfig reads a simple env file: KEY=VALUE per line, optional export
 // prefix, # comments, and optional single or double quotes around the value.
@@ -22,6 +43,14 @@ func loadConfig(path string) (Config, error) {
 		return nil, err
 	}
 	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if err := checkConfigFileInfo(path, fi, os.Geteuid()); err != nil {
+		return nil, err
+	}
 
 	cfg := Config{}
 	scanner := bufio.NewScanner(f)
@@ -127,6 +156,27 @@ func (c Config) hasPassword() bool {
 	return c.effectiveEnv("RESTIC_PASSWORD") != "" ||
 		c.effectiveEnv("RESTIC_PASSWORD_FILE") != "" ||
 		c.effectiveEnv("RESTIC_PASSWORD_COMMAND") != ""
+}
+
+func parseBoolSetting(key, raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return false, nil
+	case "1", "true", "yes":
+		return true, nil
+	case "0", "false", "no":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid %s %q: expected true or false", key, raw)
+	}
+}
+
+func (c Config) allowInsecureNoPassword() (bool, error) {
+	return parseBoolSetting("RESTIC_INSECURE_NO_PASSWORD", c.effectiveEnv("RESTIC_INSECURE_NO_PASSWORD"))
+}
+
+func (c Config) hookInheritSecrets() (bool, error) {
+	return parseBoolSetting("HOOK_INHERIT_SECRETS", c.effectiveEnv("HOOK_INHERIT_SECRETS"))
 }
 
 // environ returns the current environment overridden by config values, so that
@@ -241,6 +291,9 @@ func (c Config) hooks(key string) ([]string, error) {
 		}
 		if strings.HasPrefix(entry, "-") {
 			return nil, fmt.Errorf("invalid %s entry %q: hook entries must be executable paths without arguments", key, entry)
+		}
+		if !filepath.IsAbs(entry) {
+			return nil, fmt.Errorf("invalid %s entry %q: hook path must be absolute", key, entry)
 		}
 	}
 	return fields, nil

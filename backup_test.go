@@ -33,10 +33,13 @@ func TestRunBackupWith(t *testing.T) {
 	t.Setenv("RESTIC_PASSWORD", "")
 	t.Setenv("RESTIC_PASSWORD_FILE", "")
 	t.Setenv("RESTIC_PASSWORD_COMMAND", "")
+	t.Setenv("RESTIC_INSECURE_NO_PASSWORD", "")
+	t.Setenv("HOOK_INHERIT_SECRETS", "")
 
-	t.Run("unencrypted_default_keep_last", func(t *testing.T) {
+	t.Run("unencrypted_explicit_opt_in_default_keep_last", func(t *testing.T) {
 		cfgPath := writeTestEnv(t, `
 RESTIC_REPOSITORY=/backup/restic
+RESTIC_INSECURE_NO_PASSWORD=true
 BACKUP_DIRS="/var/www/a:a /etc"
 `)
 		var calls [][]string
@@ -48,9 +51,9 @@ BACKUP_DIRS="/var/www/a:a /etc"
 			t.Fatal(err)
 		}
 		want := [][]string{
-			{"--insecure-no-password", "backup", "/var/www/a", "--tag", "a", "--tag", "bkp"},
-			{"--insecure-no-password", "backup", "/etc", "--tag", "etc", "--tag", "bkp"},
-			{"--insecure-no-password", "forget", "--keep-within", "30d", "--keep-last", "1", "--prune", "--tag", "bkp"},
+			{"--insecure-no-password", "backup", "--tag=a", "--tag=bkp", "--", "/var/www/a"},
+			{"--insecure-no-password", "backup", "--tag=etc", "--tag=bkp", "--", "/etc"},
+			{"--insecure-no-password", "forget", "--keep-within=30d", "--keep-last=1", "--prune", "--tag=bkp"},
 			{"--insecure-no-password", "snapshots"},
 		}
 		if !reflect.DeepEqual(calls, want) {
@@ -74,8 +77,8 @@ KEEP_LAST=0
 			t.Fatal(err)
 		}
 		want := [][]string{
-			{"backup", "/etc", "--tag", "etc", "--tag", "bkp"},
-			{"forget", "--keep-within", "30d", "--prune", "--tag", "bkp"},
+			{"backup", "--tag=etc", "--tag=bkp", "--", "/etc"},
+			{"forget", "--keep-within=30d", "--prune", "--tag=bkp"},
 			{"snapshots"},
 		}
 		if !reflect.DeepEqual(calls, want) {
@@ -86,12 +89,13 @@ KEEP_LAST=0
 	t.Run("continues_on_fatal_error_and_skips_forget", func(t *testing.T) {
 		cfgPath := writeTestEnv(t, `
 RESTIC_REPOSITORY=/backup/restic
+RESTIC_INSECURE_NO_PASSWORD=true
 BACKUP_DIRS="/bad /good"
 `)
 		var calls [][]string
 		runner := func(_ context.Context, _ []string, _ io.Reader, args ...string) error {
 			calls = append(calls, args)
-			if args[1] == "backup" && args[2] == "/bad" {
+			if args[1] == "backup" && args[len(args)-1] == "/bad" {
 				return errors.New("boom")
 			}
 			return nil
@@ -101,8 +105,8 @@ BACKUP_DIRS="/bad /good"
 			t.Fatal("expected error")
 		}
 		want := [][]string{
-			{"--insecure-no-password", "backup", "/bad", "--tag", "bad", "--tag", "bkp"},
-			{"--insecure-no-password", "backup", "/good", "--tag", "good", "--tag", "bkp"},
+			{"--insecure-no-password", "backup", "--tag=bad", "--tag=bkp", "--", "/bad"},
+			{"--insecure-no-password", "backup", "--tag=good", "--tag=bkp", "--", "/good"},
 		}
 		if !reflect.DeepEqual(calls, want) {
 			t.Errorf("calls = %v, want %v", calls, want)
@@ -112,12 +116,13 @@ BACKUP_DIRS="/bad /good"
 	t.Run("partial_backup_exit_3_still_forgets_and_returns_warning", func(t *testing.T) {
 		cfgPath := writeTestEnv(t, `
 RESTIC_REPOSITORY=/backup/restic
+RESTIC_INSECURE_NO_PASSWORD=true
 BACKUP_DIRS="/var/www /etc"
 `)
 		var calls [][]string
 		runner := func(_ context.Context, _ []string, _ io.Reader, args ...string) error {
 			calls = append(calls, args)
-			if args[1] == "backup" && args[2] == "/var/www" {
+			if args[1] == "backup" && args[len(args)-1] == "/var/www" {
 				return exitCodeError{code: 3, msg: "some files unreadable"}
 			}
 			return nil
@@ -131,12 +136,44 @@ BACKUP_DIRS="/var/www /etc"
 		}
 	})
 
+	t.Run("dash_prefixed_backup_dir_uses_double_dash", func(t *testing.T) {
+		cfgPath := writeTestEnv(t, `
+RESTIC_REPOSITORY=/backup/restic
+RESTIC_PASSWORD=secret
+BACKUP_DIRS="-weird:weird"
+`)
+		var calls [][]string
+		runner := func(_ context.Context, _ []string, _ io.Reader, args ...string) error {
+			calls = append(calls, args)
+			return nil
+		}
+		if err := runBackupWith(context.Background(), cfgPath, runner); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"backup", "--tag=weird", "--tag=bkp", "--", "-weird"}
+		if !reflect.DeepEqual(calls[0], want) {
+			t.Errorf("backup args = %v, want %v", calls[0], want)
+		}
+	})
+
+	t.Run("fails_closed_without_password_or_opt_in", func(t *testing.T) {
+		cfgPath := writeTestEnv(t, "RESTIC_REPOSITORY=/backup/restic\nBACKUP_DIRS=/etc\n")
+		if err := runBackupWith(context.Background(), cfgPath, nil); err == nil || !strings.Contains(err.Error(), "RESTIC_INSECURE_NO_PASSWORD") {
+			t.Errorf("expected fail-closed password error, got %v", err)
+		}
+
+		badOptIn := writeTestEnv(t, "RESTIC_REPOSITORY=/backup/restic\nRESTIC_INSECURE_NO_PASSWORD=maybe\nBACKUP_DIRS=/etc\n")
+		if err := runBackupWith(context.Background(), badOptIn, nil); err == nil || !strings.Contains(err.Error(), "RESTIC_INSECURE_NO_PASSWORD") {
+			t.Errorf("expected invalid RESTIC_INSECURE_NO_PASSWORD error, got %v", err)
+		}
+	})
+
 	t.Run("missing_required_config", func(t *testing.T) {
 		noRepo := writeTestEnv(t, "BACKUP_DIRS=/etc\n")
 		if err := runBackupWith(context.Background(), noRepo, nil); err == nil {
 			t.Error("expected error when RESTIC_REPOSITORY is unset")
 		}
-		noDirs := writeTestEnv(t, "RESTIC_REPOSITORY=/backup/restic\n")
+		noDirs := writeTestEnv(t, "RESTIC_REPOSITORY=/backup/restic\nRESTIC_INSECURE_NO_PASSWORD=true\n")
 		if err := runBackupWith(context.Background(), noDirs, nil); err == nil {
 			t.Error("expected error when BACKUP_DIRS is unset")
 		}
@@ -147,8 +184,17 @@ func TestRunInitAndExecWith(t *testing.T) {
 	t.Setenv("RESTIC_PASSWORD", "")
 	t.Setenv("RESTIC_PASSWORD_FILE", "")
 	t.Setenv("RESTIC_PASSWORD_COMMAND", "")
+	t.Setenv("RESTIC_INSECURE_NO_PASSWORD", "")
 
-	cfgPath := writeTestEnv(t, "RESTIC_REPOSITORY=/backup/restic\n")
+	noPwPath := writeTestEnv(t, "RESTIC_REPOSITORY=/backup/restic\n")
+	if err := runInitWith(context.Background(), noPwPath, nil); err == nil {
+		t.Error("expected runInitWith to fail closed without password or opt-in")
+	}
+	if err := runExecWith(context.Background(), noPwPath, []string{"snapshots"}, nil); err == nil {
+		t.Error("expected runExecWith to fail closed without password or opt-in")
+	}
+
+	cfgPath := writeTestEnv(t, "RESTIC_REPOSITORY=/backup/restic\nRESTIC_INSECURE_NO_PASSWORD=true\n")
 
 	var gotArgs []string
 	runner := func(_ context.Context, _ []string, _ io.Reader, args ...string) error {
@@ -198,6 +244,8 @@ func TestRunBackupHooks(t *testing.T) {
 	t.Setenv("RESTIC_PASSWORD", "")
 	t.Setenv("RESTIC_PASSWORD_FILE", "")
 	t.Setenv("RESTIC_PASSWORD_COMMAND", "")
+	t.Setenv("RESTIC_INSECURE_NO_PASSWORD", "")
+	t.Setenv("HOOK_INHERIT_SECRETS", "")
 	t.Setenv("BACKUP_STATUS", "")
 
 	envValue := func(env []string, key string) (string, bool) {
@@ -213,6 +261,7 @@ func TestRunBackupHooks(t *testing.T) {
 	t.Run("order_and_status_ok", func(t *testing.T) {
 		cfgPath := writeTestEnv(t, `
 RESTIC_REPOSITORY=/backup/restic
+RESTIC_INSECURE_NO_PASSWORD=true
 BACKUP_DIRS=/etc
 CUSTOM_VAR=hello
 BEFORE_HOOKS="/hooks/pre1.sh /hooks/pre2.sh"
@@ -260,6 +309,7 @@ AFTER_HOOKS="/hooks/post1.sh /hooks/post2.sh"
 	t.Run("before_hook_failure_aborts", func(t *testing.T) {
 		cfgPath := writeTestEnv(t, `
 RESTIC_REPOSITORY=/backup/restic
+RESTIC_INSECURE_NO_PASSWORD=true
 BACKUP_DIRS=/etc
 BEFORE_HOOKS="/hooks/pre1.sh /hooks/pre2.sh /hooks/pre3.sh"
 AFTER_HOOKS="/hooks/post1.sh"
@@ -290,6 +340,7 @@ AFTER_HOOKS="/hooks/post1.sh"
 	t.Run("partial_backup_warning_runs_after_hooks", func(t *testing.T) {
 		cfgPath := writeTestEnv(t, `
 RESTIC_REPOSITORY=/backup/restic
+RESTIC_INSECURE_NO_PASSWORD=true
 BACKUP_DIRS=/var/www
 AFTER_HOOKS="/hooks/post.sh"
 `)
@@ -324,6 +375,7 @@ AFTER_HOOKS="/hooks/post.sh"
 	t.Run("fatal_backup_failure_runs_after_hooks", func(t *testing.T) {
 		cfgPath := writeTestEnv(t, `
 RESTIC_REPOSITORY=/backup/restic
+RESTIC_INSECURE_NO_PASSWORD=true
 BACKUP_DIRS=/bad
 AFTER_HOOKS="/hooks/post.sh"
 `)
@@ -355,6 +407,7 @@ AFTER_HOOKS="/hooks/post.sh"
 	t.Run("forget_failure_runs_after_hooks", func(t *testing.T) {
 		cfgPath := writeTestEnv(t, `
 RESTIC_REPOSITORY=/backup/restic
+RESTIC_INSECURE_NO_PASSWORD=true
 BACKUP_DIRS=/etc
 AFTER_HOOKS="/hooks/post.sh"
 `)
@@ -389,6 +442,7 @@ AFTER_HOOKS="/hooks/post.sh"
 	t.Run("after_hook_failure_continues_remaining_after_hooks", func(t *testing.T) {
 		cfgPath := writeTestEnv(t, `
 RESTIC_REPOSITORY=/backup/restic
+RESTIC_INSECURE_NO_PASSWORD=true
 BACKUP_DIRS=/etc
 AFTER_HOOKS="/hooks/post1.sh /hooks/post2.sh"
 `)
@@ -428,7 +482,7 @@ AFTER_HOOKS="/hooks/post1.sh /hooks/post2.sh"
 			t.Fatal(err)
 		}
 
-		cfgPath := writeTestEnv(t, "RESTIC_REPOSITORY=/backup/restic\nBACKUP_DIRS=/etc\nAFTER_HOOKS="+okScript+"\n")
+		cfgPath := writeTestEnv(t, "RESTIC_REPOSITORY=/backup/restic\nRESTIC_INSECURE_NO_PASSWORD=true\nBACKUP_DIRS=/etc\nAFTER_HOOKS="+okScript+"\n")
 		runRestic := func(_ context.Context, _ []string, _ io.Reader, args ...string) error {
 			return nil
 		}
@@ -443,7 +497,7 @@ AFTER_HOOKS="/hooks/post1.sh /hooks/post2.sh"
 			t.Errorf("script output = %q, want %q", string(got), "/backup/restic:ok\n")
 		}
 
-		cfgFailPath := writeTestEnv(t, "RESTIC_REPOSITORY=/backup/restic\nBACKUP_DIRS=/etc\nBEFORE_HOOKS="+failScript+"\n")
+		cfgFailPath := writeTestEnv(t, "RESTIC_REPOSITORY=/backup/restic\nRESTIC_INSECURE_NO_PASSWORD=true\nBACKUP_DIRS=/etc\nBEFORE_HOOKS="+failScript+"\n")
 		if err := runBackupWith(context.Background(), cfgFailPath, runRestic); err == nil {
 			t.Error("expected error from failing before hook script")
 		}
@@ -452,6 +506,7 @@ AFTER_HOOKS="/hooks/post1.sh /hooks/post2.sh"
 	t.Run("canceled_context_still_runs_after_hooks", func(t *testing.T) {
 		cfgPath := writeTestEnv(t, `
 RESTIC_REPOSITORY=/backup/restic
+RESTIC_INSECURE_NO_PASSWORD=true
 BACKUP_DIRS=/etc
 BEFORE_HOOKS=/hooks/pre.sh
 AFTER_HOOKS=/hooks/post.sh
@@ -494,6 +549,7 @@ AFTER_HOOKS=/hooks/post.sh
 	t.Run("invalid_hook_flag_aborts_before_running", func(t *testing.T) {
 		cfgPath := writeTestEnv(t, `
 RESTIC_REPOSITORY=/backup/restic
+RESTIC_INSECURE_NO_PASSWORD=true
 BACKUP_DIRS=/etc
 BEFORE_HOOKS="/hooks/pre.sh --flag"
 `)
@@ -519,6 +575,7 @@ BEFORE_HOOKS="/hooks/pre.sh --flag"
 	t.Run("partial_backup_exit_code_vs_after_hook_error", func(t *testing.T) {
 		cfgPath := writeTestEnv(t, `
 RESTIC_REPOSITORY=/backup/restic
+RESTIC_INSECURE_NO_PASSWORD=true
 BACKUP_DIRS=/var/www
 AFTER_HOOKS=/hooks/post.sh
 `)
@@ -553,7 +610,7 @@ AFTER_HOOKS=/hooks/post.sh
 		}
 		defer unlock()
 
-		cfgPath := writeTestEnv(t, "RESTIC_REPOSITORY=/backup/restic\nBACKUP_DIRS=/etc\nBEFORE_HOOKS=/hooks/pre.sh\nLOCK_FILE="+lockPath+"\n")
+		cfgPath := writeTestEnv(t, "RESTIC_REPOSITORY=/backup/restic\nRESTIC_INSECURE_NO_PASSWORD=true\nBACKUP_DIRS=/etc\nBEFORE_HOOKS=/hooks/pre.sh\nLOCK_FILE="+lockPath+"\n")
 		called := false
 		runRestic := func(_ context.Context, _ []string, _ io.Reader, args ...string) error {
 			called = true
@@ -572,4 +629,146 @@ AFTER_HOOKS=/hooks/post.sh
 			t.Error("expected locked run not to invoke hooks or restic")
 		}
 	})
+
+	t.Run("hook_secrets_scrubbed_by_default_and_opt_in", func(t *testing.T) {
+		cfgPath := writeTestEnv(t, `
+RESTIC_REPOSITORY=/backup/restic
+RESTIC_PASSWORD=super-secret
+AWS_SECRET_ACCESS_KEY=aws-secret
+CUSTOM_API_KEY=api-secret
+CUSTOM_VAR=visible
+BACKUP_DIRS=/etc
+BEFORE_HOOKS=/hooks/pre.sh
+AFTER_HOOKS=/hooks/post.sh
+`)
+		var beforeEnv, afterEnv, resticEnv []string
+		runRestic := func(_ context.Context, env []string, _ io.Reader, args ...string) error {
+			if resticEnv == nil {
+				resticEnv = env
+			}
+			return nil
+		}
+		runHook := func(_ context.Context, env []string, path string) error {
+			if path == "/hooks/pre.sh" {
+				beforeEnv = env
+			} else {
+				afterEnv = env
+			}
+			return nil
+		}
+		if err := runBackupWithHooks(context.Background(), cfgPath, runRestic, runHook); err != nil {
+			t.Fatal(err)
+		}
+		if v, ok := envValue(resticEnv, "RESTIC_PASSWORD"); !ok || v != "super-secret" {
+			t.Errorf("restic should still receive RESTIC_PASSWORD, got (%q, %v)", v, ok)
+		}
+		for _, env := range [][]string{beforeEnv, afterEnv} {
+			for _, secretKey := range []string{"RESTIC_PASSWORD", "AWS_SECRET_ACCESS_KEY", "CUSTOM_API_KEY"} {
+				if _, ok := envValue(env, secretKey); ok {
+					t.Errorf("hook env unexpectedly leaked %s", secretKey)
+				}
+			}
+			if v, ok := envValue(env, "RESTIC_REPOSITORY"); !ok || v != "/backup/restic" {
+				t.Errorf("hook env missing RESTIC_REPOSITORY, got (%q, %v)", v, ok)
+			}
+			if v, ok := envValue(env, "CUSTOM_VAR"); !ok || v != "visible" {
+				t.Errorf("hook env missing CUSTOM_VAR, got (%q, %v)", v, ok)
+			}
+		}
+		if v, ok := envValue(afterEnv, "BACKUP_STATUS"); !ok || v != "ok" {
+			t.Errorf("after hook missing BACKUP_STATUS=ok, got (%q, %v)", v, ok)
+		}
+
+		optInPath := writeTestEnv(t, `
+RESTIC_REPOSITORY=/backup/restic
+RESTIC_PASSWORD=super-secret
+AWS_SECRET_ACCESS_KEY=aws-secret
+CUSTOM_API_KEY=api-secret
+HOOK_INHERIT_SECRETS=true
+BACKUP_DIRS=/etc
+BEFORE_HOOKS=/hooks/pre.sh
+`)
+		var inheritedEnv []string
+		if err := runBackupWithHooks(context.Background(), optInPath, runRestic, func(_ context.Context, env []string, _ string) error {
+			inheritedEnv = env
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, secretKey := range []string{"RESTIC_PASSWORD", "AWS_SECRET_ACCESS_KEY", "CUSTOM_API_KEY"} {
+			if _, ok := envValue(inheritedEnv, secretKey); !ok {
+				t.Errorf("expected %s when HOOK_INHERIT_SECRETS=true", secretKey)
+			}
+		}
+
+		badHookOpt := writeTestEnv(t, "RESTIC_REPOSITORY=/backup/restic\nRESTIC_PASSWORD=s\nHOOK_INHERIT_SECRETS=bogus\nBACKUP_DIRS=/etc\n")
+		if err := runBackupWithHooks(context.Background(), badHookOpt, runRestic, runHook); err == nil {
+			t.Error("expected error for invalid HOOK_INHERIT_SECRETS")
+		}
+	})
+}
+
+func TestValidateHookExecutable(t *testing.T) {
+	euid := os.Geteuid()
+
+	if err := validateHookExecutable("relative/hook.sh", euid); err == nil || !strings.Contains(err.Error(), "absolute") {
+		t.Errorf("expected absolute path error, got %v", err)
+	}
+
+	dir := t.TempDir()
+	hookPath := filepath.Join(dir, "hook.sh")
+	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateHookExecutable(hookPath, euid); err != nil {
+		t.Errorf("valid hook rejected: %v", err)
+	}
+
+	// Group-writable hook rejected.
+	if err := os.Chmod(hookPath, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateHookExecutable(hookPath, euid); err == nil || !strings.Contains(err.Error(), "writable") {
+		t.Errorf("expected writable hook error, got %v", err)
+	}
+	_ = os.Chmod(hookPath, 0o755)
+
+	// Non-executable hook rejected.
+	if err := os.Chmod(hookPath, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateHookExecutable(hookPath, euid); err == nil || !strings.Contains(err.Error(), "not executable") {
+		t.Errorf("expected not-executable error, got %v", err)
+	}
+	_ = os.Chmod(hookPath, 0o755)
+
+	// Directory instead of regular file rejected.
+	subDir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateHookExecutable(subDir, euid); err == nil || !strings.Contains(err.Error(), "regular") {
+		t.Errorf("expected regular file error, got %v", err)
+	}
+
+	// Writable parent directory rejected.
+	writableDir := filepath.Join(dir, "writable")
+	if err := os.Mkdir(writableDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(writableDir, 0o777)
+	inWritable := filepath.Join(writableDir, "hook.sh")
+	if err := os.WriteFile(inWritable, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateHookExecutable(inWritable, euid); err == nil || !strings.Contains(err.Error(), "writable") {
+		t.Errorf("expected writable directory error, got %v", err)
+	}
+
+	// Non-root owner rejected when euid == 0 (unless running tests as uid 0).
+	if euid != 0 {
+		if err := validateHookExecutable(hookPath, 0); err == nil || !strings.Contains(err.Error(), "owned by root") {
+			t.Errorf("expected root ownership error for euid 0, got %v", err)
+		}
+	}
 }

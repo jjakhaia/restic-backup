@@ -7,7 +7,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -36,10 +38,136 @@ func execRestic(ctx context.Context, env []string, stdin io.Reader, args ...stri
 }
 
 func execHook(ctx context.Context, env []string, path string) error {
+	if err := validateHookExecutable(path, os.Geteuid()); err != nil {
+		return err
+	}
 	cmd := exec.CommandContext(ctx, path)
 	cmd.Env = env
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	return cmd.Run()
+}
+
+func checkSafeOwner(path string, fi os.FileInfo, euid int) error {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil
+	}
+	if euid == 0 && st.Uid != 0 {
+		return fmt.Errorf("%s must be owned by root (uid 0, got uid %d)", path, st.Uid)
+	}
+	if euid != 0 && st.Uid != uint32(euid) && st.Uid != 0 {
+		return fmt.Errorf("%s must be owned by uid %d or root (got uid %d)", path, euid, st.Uid)
+	}
+	return nil
+}
+
+func checkSafeDir(dir string, euid int) error {
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%s is not a directory", dir)
+	}
+	if perm := fi.Mode().Perm(); perm&0o022 != 0 {
+		return fmt.Errorf("directory %s has insecure writable permissions %04o", dir, perm)
+	}
+	return checkSafeOwner(dir, fi, euid)
+}
+
+func validateHookExecutable(path string, euid int) error {
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("hook %q must be an absolute path", path)
+	}
+	lfi, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("hook %s: %w", path, err)
+	}
+	if err := checkSafeDir(filepath.Dir(path), euid); err != nil {
+		return fmt.Errorf("hook %s: %w", path, err)
+	}
+	if lfi.Mode()&os.ModeSymlink != 0 {
+		if err := checkSafeOwner(path, lfi, euid); err != nil {
+			return fmt.Errorf("hook %s: %w", path, err)
+		}
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return fmt.Errorf("hook %s: %w", path, err)
+		}
+		if err := checkSafeDir(filepath.Dir(resolved), euid); err != nil {
+			return fmt.Errorf("hook %s target: %w", path, err)
+		}
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("hook %s: %w", path, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("hook %s must be a regular executable file", path)
+	}
+	perm := fi.Mode().Perm()
+	if perm&0o022 != 0 {
+		return fmt.Errorf("hook %s has insecure writable permissions %04o", path, perm)
+	}
+	if perm&0o111 == 0 {
+		return fmt.Errorf("hook %s is not executable (mode %04o)", path, perm)
+	}
+	if err := checkSafeOwner(path, fi, euid); err != nil {
+		return fmt.Errorf("hook %s: %w", path, err)
+	}
+	return nil
+}
+
+func isSensitiveEnvKey(key string) bool {
+	k := strings.ToUpper(key)
+	switch k {
+	case "RESTIC_PASSWORD",
+		"RESTIC_PASSWORD_FILE",
+		"RESTIC_PASSWORD_COMMAND",
+		"RESTIC_REST_USERNAME",
+		"RESTIC_REST_PASSWORD",
+		"AWS_ACCESS_KEY_ID",
+		"AWS_SECRET_ACCESS_KEY",
+		"AWS_SESSION_TOKEN",
+		"B2_ACCOUNT_ID",
+		"B2_ACCOUNT_KEY",
+		"AZURE_ACCOUNT_NAME",
+		"AZURE_ACCOUNT_KEY",
+		"AZURE_ACCOUNT_SAS",
+		"GOOGLE_APPLICATION_CREDENTIALS",
+		"OS_PASSWORD",
+		"OS_APPLICATION_CREDENTIAL_SECRET",
+		"OS_AUTH_TOKEN",
+		"ST_KEY",
+		"ST_AUTH",
+		"RCLONE_CONFIG_PASS",
+		"GITHUB_TOKEN":
+		return true
+	}
+	for _, suffix := range []string{"_PASSWORD", "_SECRET", "_SECRET_KEY", "_TOKEN", "_API_KEY", "_PRIVATE_KEY"} {
+		if strings.HasSuffix(k, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func hookEnviron(cfg Config, baseEnv []string) ([]string, error) {
+	inherit, err := cfg.hookInheritSecrets()
+	if err != nil {
+		return nil, err
+	}
+	if inherit {
+		return baseEnv, nil
+	}
+	out := make([]string, 0, len(baseEnv))
+	for _, entry := range baseEnv {
+		k, _, _ := strings.Cut(entry, "=")
+		if !isSensitiveEnvKey(k) {
+			out = append(out, entry)
+		}
+	}
+	return out, nil
 }
 
 func withEnv(env []string, key, value string) []string {
@@ -53,13 +181,20 @@ func withEnv(env []string, key, value string) []string {
 	return append(out, prefix+value)
 }
 
-func resticArgs(cfg Config, args ...string) []string {
+func resticArgs(cfg Config, args ...string) ([]string, error) {
+	allowInsecure, err := cfg.allowInsecureNoPassword()
+	if err != nil {
+		return nil, err
+	}
 	if cfg.hasPassword() {
-		return append([]string(nil), args...)
+		return append([]string(nil), args...), nil
+	}
+	if !allowInsecure {
+		return nil, errors.New("no repository password configured: set RESTIC_PASSWORD, RESTIC_PASSWORD_FILE, or RESTIC_PASSWORD_COMMAND, or set RESTIC_INSECURE_NO_PASSWORD=true to explicitly allow an unencrypted repository")
 	}
 	out := make([]string, 0, len(args)+1)
 	out = append(out, "--insecure-no-password")
-	return append(out, args...)
+	return append(out, args...), nil
 }
 
 func isPartialBackupError(err error) bool {
@@ -74,6 +209,13 @@ func loadResticConfig(configPath string) (Config, error) {
 	}
 	if cfg.effectiveEnv("RESTIC_REPOSITORY") == "" {
 		return nil, errors.New("RESTIC_REPOSITORY is not set")
+	}
+	allowInsecure, err := cfg.allowInsecureNoPassword()
+	if err != nil {
+		return nil, err
+	}
+	if !cfg.hasPassword() && !allowInsecure {
+		return nil, errors.New("no repository password configured: set RESTIC_PASSWORD, RESTIC_PASSWORD_FILE, or RESTIC_PASSWORD_COMMAND, or set RESTIC_INSECURE_NO_PASSWORD=true to explicitly allow an unencrypted repository")
 	}
 	return cfg, nil
 }
@@ -110,6 +252,12 @@ func runBackupWithHooks(ctx context.Context, configPath string, run resticRunner
 		return err
 	}
 
+	env := cfg.environ()
+	hookEnv, err := hookEnviron(cfg, env)
+	if err != nil {
+		return err
+	}
+
 	unlock, err := acquireBackupLock(cfg)
 	if err != nil {
 		return err
@@ -119,14 +267,13 @@ func runBackupWithHooks(ctx context.Context, configPath string, run resticRunner
 	backupTag := cfg.get("BACKUP_TAG", "bkp")
 	keepWithin := cfg.get("KEEP_WITHIN", "30d")
 	keepLast := cfg.get("KEEP_LAST", "1")
-	env := cfg.environ()
 
 	for _, hook := range beforeHooks {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		fmt.Printf("==> Running before hook: %s\n", hook)
-		if err := runHook(ctx, env, hook); err != nil {
+		if err := runHook(ctx, hookEnv, hook); err != nil {
 			return fmt.Errorf("before hook %s: %w", hook, err)
 		}
 	}
@@ -139,7 +286,11 @@ func runBackupWithHooks(ctx context.Context, configPath string, run resticRunner
 			break
 		}
 		fmt.Printf("==> Backing up %s (tag: %s)\n", d.Path, d.Tag)
-		args := resticArgs(cfg, "backup", d.Path, "--tag", d.Tag, "--tag", backupTag)
+		args, err := resticArgs(cfg, "backup", "--tag="+d.Tag, "--tag="+backupTag, "--", d.Path)
+		if err != nil {
+			fatalErrs = append(fatalErrs, err)
+			break
+		}
 		if err := run(ctx, env, nil, args...); err != nil {
 			if isPartialBackupError(err) {
 				fmt.Fprintf(os.Stderr, "WARNING: %s backed up with warnings (exit code 3: some source files could not be read)\n", d.Path)
@@ -159,15 +310,22 @@ func runBackupWithHooks(ctx context.Context, configPath string, run resticRunner
 		runErrs = append(fatalErrs, warnings...)
 	} else {
 		fmt.Printf("==> Forgetting snapshots older than %s\n", keepWithin)
-		forgetArgs := []string{"forget", "--keep-within", keepWithin}
+		forgetArgs := []string{"forget", "--keep-within=" + keepWithin}
 		if keepLast != "0" {
-			forgetArgs = append(forgetArgs, "--keep-last", keepLast)
+			forgetArgs = append(forgetArgs, "--keep-last="+keepLast)
 		}
-		forgetArgs = append(forgetArgs, "--prune", "--tag", backupTag)
-		if err := run(ctx, env, nil, resticArgs(cfg, forgetArgs...)...); err != nil {
+		forgetArgs = append(forgetArgs, "--prune", "--tag="+backupTag)
+		fullForgetArgs, err := resticArgs(cfg, forgetArgs...)
+		if err != nil {
 			status = "failed"
 			runErrs = append(warnings, err)
-		} else if err := run(ctx, env, nil, resticArgs(cfg, "snapshots")...); err != nil {
+		} else if err := run(ctx, env, nil, fullForgetArgs...); err != nil {
+			status = "failed"
+			runErrs = append(warnings, err)
+		} else if snapArgs, err := resticArgs(cfg, "snapshots"); err != nil {
+			status = "failed"
+			runErrs = append(warnings, err)
+		} else if err := run(ctx, env, nil, snapArgs...); err != nil {
 			status = "failed"
 			runErrs = append(warnings, err)
 		} else if len(warnings) > 0 {
@@ -190,7 +348,7 @@ func runBackupWithHooks(ctx context.Context, configPath string, run resticRunner
 			hookCtx, cancelHook = context.WithTimeout(context.WithoutCancel(ctx), afterHookShutdownTimeout)
 			defer cancelHook()
 		}
-		afterEnv := withEnv(env, "BACKUP_STATUS", status)
+		afterEnv := withEnv(hookEnv, "BACKUP_STATUS", status)
 		for _, hook := range afterHooks {
 			if hookCtx.Err() != nil {
 				afterErrs = append(afterErrs, hookCtx.Err())
@@ -220,7 +378,11 @@ func runInitWith(ctx context.Context, configPath string, run resticRunner) error
 	if err != nil {
 		return err
 	}
-	return run(ctx, cfg.environ(), os.Stdin, resticArgs(cfg, "init")...)
+	args, err := resticArgs(cfg, "init")
+	if err != nil {
+		return err
+	}
+	return run(ctx, cfg.environ(), os.Stdin, args...)
 }
 
 // runExec executes an arbitrary restic subcommand with the configured environment
@@ -237,5 +399,9 @@ func runExecWith(ctx context.Context, configPath string, args []string, run rest
 	if err != nil {
 		return err
 	}
-	return run(ctx, cfg.environ(), os.Stdin, resticArgs(cfg, args...)...)
+	fullArgs, err := resticArgs(cfg, args...)
+	if err != nil {
+		return err
+	}
+	return run(ctx, cfg.environ(), os.Stdin, fullArgs...)
 }

@@ -1,11 +1,14 @@
 package main
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func TestLoadConfig(t *testing.T) {
@@ -140,6 +143,8 @@ func TestConfigEnvironAndPassword(t *testing.T) {
 	t.Setenv("RESTIC_PASSWORD", "")
 	t.Setenv("RESTIC_PASSWORD_FILE", "")
 	t.Setenv("RESTIC_PASSWORD_COMMAND", "")
+	t.Setenv("RESTIC_INSECURE_NO_PASSWORD", "")
+	t.Setenv("HOOK_INHERIT_SECRETS", "")
 
 	cfg := Config{
 		"RESTIC_TEST_OVERRIDE": "from-cfg",
@@ -174,6 +179,44 @@ func TestConfigEnvironAndPassword(t *testing.T) {
 	if (Config{"RESTIC_PASSWORD": ""}).hasPassword() {
 		t.Error("expected explicit empty RESTIC_PASSWORD in config to override process environment")
 	}
+
+	if allow, err := (Config{}).allowInsecureNoPassword(); err != nil || allow {
+		t.Errorf("default allowInsecureNoPassword() = (%v, %v), want (false, nil)", allow, err)
+	}
+	for _, val := range []string{"true", "TRUE", "1", "yes"} {
+		if allow, err := (Config{"RESTIC_INSECURE_NO_PASSWORD": val}).allowInsecureNoPassword(); err != nil || !allow {
+			t.Errorf("allowInsecureNoPassword(%q) = (%v, %v), want (true, nil)", val, allow, err)
+		}
+	}
+	for _, val := range []string{"false", "0", "no", ""} {
+		if allow, err := (Config{"RESTIC_INSECURE_NO_PASSWORD": val}).allowInsecureNoPassword(); err != nil || allow {
+			t.Errorf("allowInsecureNoPassword(%q) = (%v, %v), want (false, nil)", val, allow, err)
+		}
+	}
+	if _, err := (Config{"RESTIC_INSECURE_NO_PASSWORD": "maybe"}).allowInsecureNoPassword(); err == nil {
+		t.Error("expected error for invalid RESTIC_INSECURE_NO_PASSWORD")
+	}
+	t.Setenv("RESTIC_INSECURE_NO_PASSWORD", "true")
+	if allow, err := (Config{}).allowInsecureNoPassword(); err != nil || !allow {
+		t.Errorf("env allowInsecureNoPassword() = (%v, %v), want (true, nil)", allow, err)
+	}
+	if allow, err := (Config{"RESTIC_INSECURE_NO_PASSWORD": "false"}).allowInsecureNoPassword(); err != nil || allow {
+		t.Errorf("config override allowInsecureNoPassword() = (%v, %v), want (false, nil)", allow, err)
+	}
+
+	if inherit, err := (Config{}).hookInheritSecrets(); err != nil || inherit {
+		t.Errorf("default hookInheritSecrets() = (%v, %v), want (false, nil)", inherit, err)
+	}
+	if inherit, err := (Config{"HOOK_INHERIT_SECRETS": "true"}).hookInheritSecrets(); err != nil || !inherit {
+		t.Errorf("hookInheritSecrets(true) = (%v, %v), want (true, nil)", inherit, err)
+	}
+	if _, err := (Config{"HOOK_INHERIT_SECRETS": "invalid"}).hookInheritSecrets(); err == nil {
+		t.Error("expected error for invalid HOOK_INHERIT_SECRETS")
+	}
+	t.Setenv("HOOK_INHERIT_SECRETS", "true")
+	if inherit, err := (Config{"HOOK_INHERIT_SECRETS": "false"}).hookInheritSecrets(); err != nil || inherit {
+		t.Errorf("config override hookInheritSecrets() = (%v, %v), want (false, nil)", inherit, err)
+	}
 }
 
 func TestConfigHooks(t *testing.T) {
@@ -187,7 +230,9 @@ func TestConfigHooks(t *testing.T) {
 		{"empty", Config{"BEFORE_HOOKS": ""}, nil, false},
 		{"whitespace", Config{"BEFORE_HOOKS": "   \t  "}, nil, false},
 		{"single", Config{"BEFORE_HOOKS": "/etc/restic/pre.sh"}, []string{"/etc/restic/pre.sh"}, false},
-		{"multiple_and_relative", Config{"BEFORE_HOOKS": "/etc/restic/a.sh  ./local-hook.sh\t/usr/local/bin/b"}, []string{"/etc/restic/a.sh", "./local-hook.sh", "/usr/local/bin/b"}, false},
+		{"multiple_absolute", Config{"BEFORE_HOOKS": "/etc/restic/a.sh  /etc/restic/b.sh\t/usr/local/bin/c"}, []string{"/etc/restic/a.sh", "/etc/restic/b.sh", "/usr/local/bin/c"}, false},
+		{"relative_dot_rejected", Config{"BEFORE_HOOKS": "./local-hook.sh"}, nil, true},
+		{"relative_bare_rejected", Config{"BEFORE_HOOKS": "pre.sh"}, nil, true},
 		{"quoted_spaces", Config{"BEFORE_HOOKS": `"/opt/my hooks/pre.sh" '/opt/other hooks/post.sh' /etc/hook\ with\ spaces.sh`}, []string{"/opt/my hooks/pre.sh", "/opt/other hooks/post.sh", "/etc/hook with spaces.sh"}, false},
 		{"double_quoted_escapes", Config{"BEFORE_HOOKS": `"/opt/a\"b/hook.sh"`}, []string{`/opt/a"b/hook.sh`}, false},
 		{"unterminated_quote", Config{"BEFORE_HOOKS": `"/opt/my hooks/pre.sh`}, nil, true},
@@ -212,5 +257,48 @@ func TestConfigHooks(t *testing.T) {
 				t.Errorf("hooks() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+type fakeFileInfo struct {
+	name string
+	mode fs.FileMode
+	uid  uint32
+}
+
+func (f fakeFileInfo) Name() string       { return f.name }
+func (f fakeFileInfo) Size() int64        { return 0 }
+func (f fakeFileInfo) Mode() fs.FileMode  { return f.mode }
+func (f fakeFileInfo) ModTime() time.Time { return time.Time{} }
+func (f fakeFileInfo) IsDir() bool        { return f.mode.IsDir() }
+func (f fakeFileInfo) Sys() any           { return &syscall.Stat_t{Uid: f.uid} }
+
+func TestConfigPermissionsAndOwnership(t *testing.T) {
+	for _, perm := range []os.FileMode{0o644, 0o620, 0o640} {
+		path := filepath.Join(t.TempDir(), "restic.env")
+		if err := os.WriteFile(path, []byte("RESTIC_REPOSITORY=/backup/restic\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, perm); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := loadConfig(path); err == nil || !strings.Contains(err.Error(), "insecure permissions") {
+			t.Errorf("loadConfig(%04o) expected insecure permissions error, got %v", perm, err)
+		}
+	}
+
+	dirPath := t.TempDir()
+	if _, err := loadConfig(dirPath); err == nil || !strings.Contains(err.Error(), "regular file") {
+		t.Errorf("loadConfig(dir) expected regular file error, got %v", err)
+	}
+
+	if err := checkConfigFileInfo("/etc/restic/restic.env", fakeFileInfo{name: "restic.env", mode: 0o600, uid: 1000}, 0); err == nil || !strings.Contains(err.Error(), "owned by root") {
+		t.Errorf("expected non-root ownership error for euid 0, got %v", err)
+	}
+	if err := checkConfigFileInfo("/etc/restic/restic.env", fakeFileInfo{name: "restic.env", mode: 0o600, uid: 0}, 0); err != nil {
+		t.Errorf("unexpected error for root-owned 0600 config: %v", err)
+	}
+	if err := checkConfigFileInfo("/etc/restic/restic.env", fakeFileInfo{name: "restic.env", mode: 0o600, uid: 1001}, 1000); err == nil {
+		t.Errorf("expected ownership error when uid != euid and uid != 0")
 	}
 }
