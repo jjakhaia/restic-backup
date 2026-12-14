@@ -125,7 +125,7 @@ func TestApplyScheduleTo(t *testing.T) {
 	cfgPath := filepath.Join(dir, "restic.env")
 	dropin := filepath.Join(dir, "restic-backup.timer.d", "schedule.conf")
 
-	accept := func(_ context.Context, s string) error { return nil }
+	accept := func(_ context.Context, _ string) error { return nil }
 	reject := func(_ context.Context, s string) error { return errors.New("bad calendar: " + s) }
 
 	// Empty schedule when drop-in doesn't exist is a no-op.

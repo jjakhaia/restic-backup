@@ -448,7 +448,7 @@ BACKUP_DIRS=/etc
 AFTER_HOOKS="/hooks/post1.sh /hooks/post2.sh"
 `)
 		var hookCalls []string
-		runRestic := func(_ context.Context, _ []string, _ io.Reader, args ...string) error {
+		runRestic := func(_ context.Context, _ []string, _ io.Reader, _ ...string) error {
 			return nil
 		}
 		runHook := func(_ context.Context, _ []string, path string) error {
@@ -484,7 +484,7 @@ AFTER_HOOKS="/hooks/post1.sh /hooks/post2.sh"
 		}
 
 		cfgPath := writeTestEnv(t, "RESTIC_REPOSITORY=/backup/restic\nRESTIC_INSECURE_NO_PASSWORD=true\nBACKUP_DIRS=/etc\nAFTER_HOOKS="+okScript+"\n")
-		runRestic := func(_ context.Context, _ []string, _ io.Reader, args ...string) error {
+		runRestic := func(_ context.Context, _ []string, _ io.Reader, _ ...string) error {
 			return nil
 		}
 		if err := runBackupWith(context.Background(), cfgPath, runRestic); err != nil {
@@ -555,11 +555,11 @@ BACKUP_DIRS=/etc
 BEFORE_HOOKS="/hooks/pre.sh --flag"
 `)
 		called := false
-		runRestic := func(_ context.Context, _ []string, _ io.Reader, args ...string) error {
+		runRestic := func(_ context.Context, _ []string, _ io.Reader, _ ...string) error {
 			called = true
 			return nil
 		}
-		runHook := func(_ context.Context, _ []string, path string) error {
+		runHook := func(_ context.Context, _ []string, _ string) error {
 			called = true
 			return nil
 		}
@@ -613,7 +613,7 @@ AFTER_HOOKS=/hooks/post.sh
 
 		cfgPath := writeTestEnv(t, "RESTIC_REPOSITORY=/backup/restic\nRESTIC_INSECURE_NO_PASSWORD=true\nBACKUP_DIRS=/etc\nBEFORE_HOOKS=/hooks/pre.sh\nLOCK_FILE="+lockPath+"\n")
 		called := false
-		runRestic := func(_ context.Context, _ []string, _ io.Reader, args ...string) error {
+		runRestic := func(_ context.Context, _ []string, _ io.Reader, _ ...string) error {
 			called = true
 			return nil
 		}
@@ -649,7 +649,7 @@ BEFORE_HOOKS=/hooks/pre.sh
 AFTER_HOOKS=/hooks/post.sh
 `)
 		var beforeEnv, afterEnv, resticEnv []string
-		runRestic := func(_ context.Context, env []string, _ io.Reader, args ...string) error {
+		runRestic := func(_ context.Context, env []string, _ io.Reader, _ ...string) error {
 			if resticEnv == nil {
 				resticEnv = env
 			}

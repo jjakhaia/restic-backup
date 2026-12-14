@@ -49,10 +49,10 @@ func TestParseResticVersion(t *testing.T) {
 		{"something else", 0, 0, false},
 		{"restic bad.version", 0, 0, false},
 	} {
-		maj, min, ok := parseResticVersion(tc.out)
-		if ok != tc.ok || maj != tc.major || min != tc.min {
+		maj, minorVal, ok := parseResticVersion(tc.out)
+		if ok != tc.ok || maj != tc.major || minorVal != tc.min {
 			t.Errorf("parseResticVersion(%q) = (%d, %d, %v), want (%d, %d, %v)",
-				tc.out, maj, min, ok, tc.major, tc.min, tc.ok)
+				tc.out, maj, minorVal, ok, tc.major, tc.min, tc.ok)
 		}
 	}
 }
@@ -70,7 +70,7 @@ func TestLatestResticTag(t *testing.T) {
 			w.WriteHeader(http.StatusFound)
 		})
 
-		tag, err := latestResticTagFromRedirect(context.Background(), client, "https://github.com/restic/restic/releases/latest")
+		tag, err := latestResticTagFromRedirect(context.Background(), client)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -80,18 +80,18 @@ func TestLatestResticTag(t *testing.T) {
 	})
 
 	t.Run("redirect_errors", func(t *testing.T) {
-		noRedir := newTestClient(func(w http.ResponseWriter, r *http.Request) {
+		noRedir := newTestClient(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		})
-		if _, err := latestResticTagFromRedirect(context.Background(), noRedir, "https://github.com/restic/restic/releases/latest"); err == nil {
+		if _, err := latestResticTagFromRedirect(context.Background(), noRedir); err == nil {
 			t.Error("expected error when no redirect returned")
 		}
 
-		badLoc := newTestClient(func(w http.ResponseWriter, r *http.Request) {
+		badLoc := newTestClient(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Location", "https://github.com/restic/restic")
 			w.WriteHeader(http.StatusFound)
 		})
-		if _, err := latestResticTagFromRedirect(context.Background(), badLoc, "https://github.com/restic/restic/releases/latest"); err == nil {
+		if _, err := latestResticTagFromRedirect(context.Background(), badLoc); err == nil {
 			t.Error("expected error for unexpected redirect location")
 		}
 	})
@@ -145,7 +145,7 @@ func TestLatestResticTag(t *testing.T) {
 }
 
 func TestDownloadSizeLimit(t *testing.T) {
-	client := newTestClient(func(w http.ResponseWriter, r *http.Request) {
+	client := newTestClient(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("0123456789"))
 	})
 
@@ -182,18 +182,18 @@ func TestValidateResticTagAndRedirects(t *testing.T) {
 		"https://github.com/restic/restic/releases/tag/v0.16.0",
 		"https://github.com/restic/restic/releases/tag/v0.18.0/../../bad",
 	} {
-		client := newTestClient(func(w http.ResponseWriter, r *http.Request) {
+		client := newTestClient(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Location", loc)
 			w.WriteHeader(http.StatusFound)
 		})
-		if _, err := latestResticTagFromRedirect(context.Background(), client, resticLatestPage); err == nil {
+		if _, err := latestResticTagFromRedirect(context.Background(), client); err == nil {
 			t.Errorf("expected redirect location %q to be rejected", loc)
 		}
 	}
 
 	// API returning invalid/traversal/downgrade tag_name must fail.
 	for _, payload := range []string{`{"tag_name":"v0.16.4"}`, `{"tag_name":"../v0.18.0"}`, `{"tag_name":"v0.18.0-rc1"}`} {
-		client := newTestClient(func(w http.ResponseWriter, r *http.Request) {
+		client := newTestClient(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte(payload))
 		})
 		if _, err := latestResticTagFromAPI(context.Background(), client, "https://example.test/api"); err == nil {

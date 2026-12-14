@@ -365,7 +365,7 @@ func installFile(dst string, data []byte, mode os.FileMode) (bool, error) {
 		}
 	}
 
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil { //nolint:gosec // G301: system directories like /usr/local/bin and /etc/systemd/system/*.d require 0755; private dirs are created 0700 beforehand
 		return false, err
 	}
 
@@ -376,11 +376,11 @@ func installFile(dst string, data []byte, mode os.FileMode) (bool, error) {
 	defer os.Remove(tmp.Name())
 
 	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
+		_ = tmp.Close()
 		return false, err
 	}
 	if err := tmp.Chmod(mode); err != nil {
-		tmp.Close()
+		_ = tmp.Close()
 		return false, err
 	}
 	if err := tmp.Close(); err != nil {

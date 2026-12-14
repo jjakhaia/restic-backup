@@ -1,1 +1,23 @@
-restic-backup
+# Built binaries and release artifacts
+/restic-backup
+restic-backup_linux_*
+/dist/
+SHA256SUMS
+*.test
+
+# Go test coverage and profiles
+*.out
+*.prof
+
+# Local environment and secret files (do not ignore config/restic.env)
+.env
+.env.local
+*.key
+*.pem
+
+# OS and editor files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~

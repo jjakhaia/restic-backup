@@ -10,13 +10,13 @@ import (
 )
 
 func ensurePrivateDir(dir string, euid int) error {
-	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil { //nolint:gosec // G703: dir is an internal runtime/cache lock directory validated below
 		return err
 	}
-	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) { //nolint:gosec // G703: dir is an internal runtime/cache lock directory validated below
 		return err
 	}
-	lfi, err := os.Lstat(dir)
+	lfi, err := os.Lstat(dir) //nolint:gosec // G703: dir ownership and 0700 mode are verified immediately below
 	if err != nil {
 		return err
 	}
@@ -26,7 +26,7 @@ func ensurePrivateDir(dir string, euid int) error {
 	if perm := lfi.Mode().Perm(); perm&0o077 != 0 {
 		return fmt.Errorf("lock directory %s has insecure permissions %04o", dir, perm)
 	}
-	if st, ok := lfi.Sys().(*syscall.Stat_t); ok && st.Uid != uint32(euid) {
+	if st, ok := lfi.Sys().(*syscall.Stat_t); ok && !uidMatches(st.Uid, euid) {
 		return fmt.Errorf("lock directory %s must be owned by uid %d (got uid %d)", dir, euid, st.Uid)
 	}
 	return nil
@@ -36,7 +36,7 @@ func ensurePrivateDir(dir string, euid int) error {
 // an unlock function. The lock file is intentionally kept on disk to avoid
 // flock/unlink races.
 func acquireLock(path string) (func(), error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil { //nolint:gosec // G703: parent dir tree is verified by checkSafeDirTree below
 		return nil, fmt.Errorf("locking %s: %w", path, err)
 	}
 	absPath, err := filepath.Abs(path)
@@ -46,7 +46,7 @@ func acquireLock(path string) (func(), error) {
 	if err := checkSafeDirTree(filepath.Dir(absPath), os.Geteuid()); err != nil {
 		return nil, fmt.Errorf("locking %s: %w", path, err)
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600) //nolint:gosec // G703: parent dir is verified by checkSafeDirTree and symlinks are rejected via O_NOFOLLOW
 	if err != nil {
 		return nil, fmt.Errorf("locking %s: %w", path, err)
 	}
@@ -63,7 +63,7 @@ func acquireLock(path string) (func(), error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("locking %s: insecure permissions %04o", path, perm)
 	}
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Uid != uint32(os.Geteuid()) {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && !uidMatches(st.Uid, os.Geteuid()) {
 		_ = f.Close()
 		return nil, fmt.Errorf("locking %s: owned by uid %d, expected %d", path, st.Uid, os.Geteuid())
 	}

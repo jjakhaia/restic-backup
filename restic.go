@@ -194,11 +194,11 @@ func parseResticVersion(out string) (major, minor int, ok bool) {
 	if end == 0 {
 		return 0, 0, false
 	}
-	min, err := strconv.Atoi(minorStr[:end])
+	minorVal, err := strconv.Atoi(minorStr[:end])
 	if err != nil {
 		return 0, 0, false
 	}
-	return maj, min, true
+	return maj, minorVal, true
 }
 
 func validateResticTag(tag string) (string, error) {
@@ -213,18 +213,18 @@ func validateResticTag(tag string) (string, error) {
 }
 
 func latestResticTag(ctx context.Context) (string, error) {
-	if tag, err := latestResticTagFromRedirect(ctx, httpClient, resticLatestPage); err == nil {
+	if tag, err := latestResticTagFromRedirect(ctx, httpClient); err == nil {
 		return tag, nil
 	}
 	return latestResticTagFromAPI(ctx, httpClient, resticLatestAPI)
 }
 
-func latestResticTagFromRedirect(ctx context.Context, client *http.Client, pageURL string) (string, error) {
+func latestResticTagFromRedirect(ctx context.Context, client *http.Client) (string, error) {
 	noRedirect := *client
 	noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, pageURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, resticLatestPage, nil)
 	if err != nil {
 		return "", err
 	}
@@ -234,18 +234,18 @@ func latestResticTagFromRedirect(ctx context.Context, client *http.Client, pageU
 	if err != nil {
 		return "", err
 	}
-	resp.Body.Close()
+	_ = resp.Body.Close()
 	if resp.StatusCode < 300 || resp.StatusCode >= 400 {
-		return "", fmt.Errorf("HEAD %s: expected redirect, got %s", pageURL, resp.Status)
+		return "", fmt.Errorf("HEAD %s: expected redirect, got %s", resticLatestPage, resp.Status)
 	}
 	loc := resp.Header.Get("Location")
 	u, err := req.URL.Parse(loc)
 	if err != nil {
-		return "", fmt.Errorf("HEAD %s: invalid redirect location %q: %w", pageURL, loc, err)
+		return "", fmt.Errorf("HEAD %s: invalid redirect location %q: %w", resticLatestPage, loc, err)
 	}
 	const prefix = "/restic/restic/releases/tag/"
 	if u.Scheme != "https" || u.Host != "github.com" || !strings.HasPrefix(u.Path, prefix) {
-		return "", fmt.Errorf("HEAD %s: unexpected redirect location %q", pageURL, loc)
+		return "", fmt.Errorf("HEAD %s: unexpected redirect location %q", resticLatestPage, loc)
 	}
 	tag := strings.TrimPrefix(u.Path, prefix)
 	return validateResticTag(tag)
@@ -284,7 +284,7 @@ func downloadWithClientLimit(ctx context.Context, client *http.Client, rawURL st
 	if u.Scheme != "https" {
 		return nil, fmt.Errorf("refusing non-HTTPS URL %q", rawURL)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil) //nolint:gosec // G704: rawURL scheme is verified as https and callers supply fixed GitHub release endpoints
 	if err != nil {
 		return nil, err
 	}
@@ -296,7 +296,7 @@ func downloadWithClientLimit(ctx context.Context, client *http.Client, rawURL st
 		}
 	}
 
-	resp, err := client.Do(req)
+	resp, err := client.Do(req) //nolint:gosec // G704: request uses an HTTPS-verified URL and checkHTTPSRedirect
 	if err != nil {
 		return nil, err
 	}
@@ -348,7 +348,7 @@ func loadKeyringFile(path string, euid int) (openpgp.EntityList, error) {
 	if err := checkSafeDirTree(filepath.Dir(absPath), euid); err != nil {
 		return nil, fmt.Errorf("RESTIC_GPG_KEYRING %s: %w", path, err)
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0) //nolint:gosec // G703: parent dir is verified by checkSafeDirTree and symlinks are rejected via O_NOFOLLOW
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
 			return nil, fmt.Errorf("RESTIC_GPG_KEYRING %s: must not be a symlink", path)

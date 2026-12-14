@@ -29,7 +29,7 @@ func checkConfigFileInfo(path string, fi os.FileInfo, euid int) error {
 		if euid == 0 && st.Uid != 0 {
 			return fmt.Errorf("%s must be owned by root (uid 0, got uid %d)", path, st.Uid)
 		}
-		if euid != 0 && st.Uid != uint32(euid) && st.Uid != 0 {
+		if euid != 0 && !uidMatches(st.Uid, euid) && st.Uid != 0 {
 			return fmt.Errorf("%s must be owned by uid %d or root (got uid %d)", path, euid, st.Uid)
 		}
 	}

@@ -57,6 +57,10 @@ func execHook(ctx context.Context, env []string, path string) error {
 	return cmd.Run()
 }
 
+func uidMatches(uid uint32, euid int) bool {
+	return euid >= 0 && int64(uid) == int64(euid)
+}
+
 func checkSafeOwner(path string, fi os.FileInfo, euid int) error {
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok {
@@ -65,7 +69,7 @@ func checkSafeOwner(path string, fi os.FileInfo, euid int) error {
 	if euid == 0 && st.Uid != 0 {
 		return fmt.Errorf("%s must be owned by root (uid 0, got uid %d)", path, st.Uid)
 	}
-	if euid != 0 && st.Uid != uint32(euid) && st.Uid != 0 {
+	if euid != 0 && !uidMatches(st.Uid, euid) && st.Uid != 0 {
 		return fmt.Errorf("%s must be owned by uid %d or root (got uid %d)", path, euid, st.Uid)
 	}
 	return nil
@@ -125,7 +129,7 @@ func validatePathTree(absPath string, euid int, finalIsFile bool) error {
 		comps = comps[1:]
 		next := filepath.Join(cur, comp)
 
-		lfi, err := os.Lstat(next)
+		lfi, err := os.Lstat(next) //nolint:gosec // G703: next is constructed component-by-component from "/" in validatePathTree
 		if err != nil {
 			return err
 		}
