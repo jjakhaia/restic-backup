@@ -13,7 +13,7 @@ import (
 	"syscall"
 )
 
-//go:embed config/restic.env systemd/restic-backup.service systemd/restic-backup.timer
+//go:embed config/restic.env config/hooks/pre-backup.sh config/hooks/post-backup.sh systemd/restic-backup.service systemd/restic-backup.timer
 var assets embed.FS
 
 const (
@@ -66,9 +66,9 @@ func runInstall(ctx context.Context, configPath string, args []string) error {
 	}
 }
 
-// installFiles installs the binary, the config (only if missing), the
-// systemd units and the schedule drop-in. systemd is reloaded only if a unit
-// or the drop-in actually changed.
+// installFiles installs the binary, the config and starter hook scripts (only if
+// missing), the systemd units and the schedule drop-in. systemd is reloaded
+// only if a unit or the drop-in actually changed.
 func installFiles(ctx context.Context, configPath string) error {
 	absConfig, err := filepath.Abs(configPath)
 	if err != nil {
@@ -114,6 +114,10 @@ func installFiles(ctx context.Context, configPath string) error {
 		return err
 	}
 
+	if err := installHookTemplates(filepath.Join(filepath.Dir(absConfig), "hooks"), os.Geteuid()); err != nil {
+		return err
+	}
+
 	serviceTpl, err := assets.ReadFile("systemd/" + serviceName)
 	if err != nil {
 		return err
@@ -149,6 +153,32 @@ func installFiles(ctx context.Context, configPath string) error {
 		return err
 	}
 	return reloadIfChanged(ctx, unitsChanged || scheduleChanged)
+}
+
+func installHookTemplates(hooksDir string, euid int) error {
+	if err := os.MkdirAll(hooksDir, 0o700); err != nil {
+		return err
+	}
+	if err := checkSafeDirTree(hooksDir, euid); err != nil {
+		return err
+	}
+	for _, name := range []string{"pre-backup.sh", "post-backup.sh"} {
+		dst := filepath.Join(hooksDir, name)
+		if _, err := os.Lstat(dst); err == nil {
+			fmt.Println("    kept     ", dst)
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		data, err := assets.ReadFile("config/hooks/" + name)
+		if err != nil {
+			return err
+		}
+		if _, err := installFile(dst, data, 0o700); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func formatServiceUnit(template []byte, configPath string) ([]byte, error) {

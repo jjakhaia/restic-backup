@@ -379,3 +379,131 @@ func TestEnableTimerWith(t *testing.T) {
 		}
 	})
 }
+
+func TestInstallHookTemplates(t *testing.T) {
+	euid := os.Geteuid()
+
+	t.Run("fresh install creates executable starter hooks", func(t *testing.T) {
+		hooksDir := filepath.Join(t.TempDir(), "hooks")
+		if err := installHookTemplates(hooksDir, euid); err != nil {
+			t.Fatalf("installHookTemplates: %v", err)
+		}
+
+		dirInfo, err := os.Lstat(hooksDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !dirInfo.IsDir() || dirInfo.Mode().Perm() != 0o700 {
+			t.Fatalf("hooksDir mode = %v, want dir 0700", dirInfo.Mode())
+		}
+
+		for _, name := range []string{"pre-backup.sh", "post-backup.sh"} {
+			dst := filepath.Join(hooksDir, name)
+			fi, err := os.Lstat(dst)
+			if err != nil {
+				t.Fatalf("stat %s: %v", name, err)
+			}
+			if !fi.Mode().IsRegular() {
+				t.Errorf("%s: expected regular file, got mode %v", name, fi.Mode())
+			}
+			if fi.Mode().Perm() != 0o700 {
+				t.Errorf("%s: perm = %04o, want 0700", name, fi.Mode().Perm())
+			}
+			data, err := os.ReadFile(dst)
+			if err != nil {
+				t.Fatal(err)
+			}
+			content := string(data)
+			if !strings.HasPrefix(content, "#!/bin/sh\n") {
+				t.Errorf("%s: missing #!/bin/sh shebang: %q", name, content)
+			}
+			if !strings.Contains(content, "set -eu") || !strings.Contains(content, "echo") {
+				t.Errorf("%s: expected set -eu and echo demo content, got %q", name, content)
+			}
+			if err := validateHookExecutable(dst, euid); err != nil {
+				t.Errorf("%s: validateHookExecutable failed: %v", name, err)
+			}
+		}
+
+		prePath := filepath.Join(hooksDir, "pre-backup.sh")
+		if err := execHook(context.Background(), os.Environ(), prePath); err != nil {
+			t.Errorf("execHook pre-backup.sh: %v", err)
+		}
+
+		postPath := filepath.Join(hooksDir, "post-backup.sh")
+		var envNoStatus []string
+		for _, entry := range os.Environ() {
+			if !strings.HasPrefix(entry, "BACKUP_STATUS=") {
+				envNoStatus = append(envNoStatus, entry)
+			}
+		}
+		if err := execHook(context.Background(), envNoStatus, postPath); err != nil {
+			t.Errorf("execHook post-backup.sh (unset BACKUP_STATUS): %v", err)
+		}
+		if err := execHook(context.Background(), withEnv(envNoStatus, "BACKUP_STATUS", "ok"), postPath); err != nil {
+			t.Errorf("execHook post-backup.sh (BACKUP_STATUS=ok): %v", err)
+		}
+	})
+
+	t.Run("existing files and symlinks are never overwritten", func(t *testing.T) {
+		hooksDir := filepath.Join(t.TempDir(), "hooks")
+		if err := os.MkdirAll(hooksDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		prePath := filepath.Join(hooksDir, "pre-backup.sh")
+		customPre := []byte("#!/bin/sh\necho custom pre\n")
+		if err := os.WriteFile(prePath, customPre, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		symTarget := filepath.Join(t.TempDir(), "custom-post.sh")
+		if err := os.WriteFile(symTarget, []byte("#!/bin/sh\necho symlink post\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		postPath := filepath.Join(hooksDir, "post-backup.sh")
+		if err := os.Symlink(symTarget, postPath); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := installHookTemplates(hooksDir, euid); err != nil {
+			t.Fatalf("installHookTemplates: %v", err)
+		}
+
+		gotPre, err := os.ReadFile(prePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotPre) != string(customPre) {
+			t.Errorf("pre-backup.sh overwritten: got %q, want %q", gotPre, customPre)
+		}
+
+		lfi, err := os.Lstat(postPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lfi.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("post-backup.sh symlink was replaced, mode = %v", lfi.Mode())
+		}
+	})
+
+	t.Run("insecure directory rejected", func(t *testing.T) {
+		badDir := filepath.Join(t.TempDir(), "hooks")
+		if err := os.MkdirAll(badDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(badDir, 0o775); err != nil {
+			t.Fatal(err)
+		}
+
+		err := installHookTemplates(badDir, euid)
+		if err == nil || !strings.Contains(err.Error(), "writable") {
+			t.Fatalf("got err=%v, want writable directory error", err)
+		}
+		for _, name := range []string{"pre-backup.sh", "post-backup.sh"} {
+			if _, statErr := os.Lstat(filepath.Join(badDir, name)); !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("%s should not have been created in insecure dir (stat err = %v)", name, statErr)
+			}
+		}
+	})
+}

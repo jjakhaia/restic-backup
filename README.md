@@ -41,7 +41,10 @@ backup/
 ├── restic_key.go               # Embedded restic PGP release signing key
 ├── install.sh                  # Quick download + SHA256-verified installer wrapper
 ├── config/
-│   └── restic.env              -> /etc/restic/          (embedded in the binary)
+│   ├── restic.env              -> /etc/restic/          (embedded in the binary)
+│   └── hooks/
+│       ├── pre-backup.sh       -> /etc/restic/hooks/    (embedded, kept if present)
+│       └── post-backup.sh      -> /etc/restic/hooks/    (embedded, kept if present)
 └── systemd/
     ├── restic-backup.service   -> /etc/systemd/system/  (embedded)
     └── restic-backup.timer     -> /etc/systemd/system/  (embedded)
@@ -151,6 +154,7 @@ If `restic` `0.17+` is already in `PATH`, nothing happens. If `restic` is missin
 |---|---|---|
 | the binary itself | `/usr/local/bin/restic-backup` | if different |
 | `config/restic.env` | `/etc/restic/restic.env` | **never** (kept if present) |
+| `config/hooks/*.sh` | `/etc/restic/hooks/` | **never** (kept if present) |
 | `systemd/*.service`, `*.timer` | `/etc/systemd/system/` | if different |
 | schedule drop-in | `/etc/systemd/system/restic-backup.timer.d/schedule.conf` | if `BACKUP_SCHEDULE` changed |
 
@@ -297,6 +301,64 @@ Sensitive credential variables (such as `RESTIC_PASSWORD*`, `RESTIC_REPOSITORY_F
 - **`BEFORE_HOOKS`**: Run sequentially before any directory is backed up. If a before hook fails, the run aborts immediately—remaining before hooks, backups, retention, and `AFTER_HOOKS` are skipped.
 - **`AFTER_HOOKS`**: Run sequentially at the end of the run whenever `BEFORE_HOOKS` succeeded, even if a backup, `forget`, or `snapshots` step failed (including on `SIGINT`/`SIGTERM`, using a 30s cleanup timeout). Each after hook receives `BACKUP_STATUS` set to `ok`, `warning` (partial backup with restic exit code 3), or `failed`. If an after hook fails, the error is logged and remaining `AFTER_HOOKS` still run.
 - **Systemd environment**: The service `PATH` includes `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, with `CacheDirectoryMode=0700` and `RuntimeDirectoryMode=0700`. Because the unit sets `NoNewPrivileges=true`, `PrivateTmp=true`, and `PrivateDevices=true`, hooks should use `runuser`/`su` instead of `sudo`, and override `PrivateTmp=false` or `PrivateDevices=false` in a service drop-in if they need host `/tmp` sockets or device nodes.
+
+#### Writing a hook
+
+`restic-backup install` (and `install files`) creates ready-to-edit executable (`0700`) starter scripts with demo `echo` commands at `/etc/restic/hooks/pre-backup.sh` and `/etc/restic/hooks/post-backup.sh` (kept if already present). You can customize them and uncomment `BEFORE_HOOKS` / `AFTER_HOOKS` in `/etc/restic/restic.env`, or create your own scripts following these rules:
+
+1. **Always start scripts with a shebang:** `restic-backup` executes hooks directly (`execve`), not through a shell. Without a first line like `#!/bin/sh` or `#!/bin/bash`, execution fails with `exec format error`.
+2. **Use `set -eu` in shell hooks:**
+   - `-e` stops the script immediately with a non-zero exit code if any command fails, so a failing `BEFORE_HOOKS` script aborts the backup instead of continuing with a missing or stale dump.
+   - `-u` treats unset or misspelled variables as errors instead of expanding them to an empty string.
+3. **Set strict ownership and permissions:** Put hooks in a root-owned directory with mode `700` (for example `/etc/restic/hooks`) and make each script `chown root:root` and `chmod 700` (executable, not group- or world-writable).
+
+Example `BEFORE_HOOKS` script (writing a database dump to a fixed path outside any public webroot, with that dump directory included in `BACKUP_DIRS`):
+
+```bash
+sudo install -d -m 700 -o root -g root /etc/restic/hooks
+
+sudo tee /etc/restic/hooks/pre-backup.sh >/dev/null <<'EOF'
+#!/bin/sh
+set -eu
+
+# Runs as root under systemd; use `runuser -u <user> -- ...` instead of `sudo`
+# if a command needs to drop privileges (NoNewPrivileges=true is enabled).
+install -d -m 700 -o root -g root /var/backups/db
+pg_dump -U postgres appdb > /var/backups/db/appdb.sql
+EOF
+sudo chmod 700 /etc/restic/hooks/pre-backup.sh
+```
+
+Example `AFTER_HOOKS` script (cleaning up temporary dumps or reacting to `BACKUP_STATUS`):
+
+```bash
+sudo tee /etc/restic/hooks/post-backup.sh >/dev/null <<'EOF'
+#!/bin/sh
+set -eu
+
+rm -f /var/backups/db/appdb.sql
+
+case "${BACKUP_STATUS:-}" in
+  ok) ;;
+  warning) echo "backup finished with warnings" >&2 ;;
+  failed)  echo "backup failed" >&2 ;;
+esac
+EOF
+sudo chmod 700 /etc/restic/hooks/post-backup.sh
+```
+
+Enable the hooks in `/etc/restic/restic.env`:
+
+```bash
+BEFORE_HOOKS="/etc/restic/hooks/pre-backup.sh"
+AFTER_HOOKS="/etc/restic/hooks/post-backup.sh"
+```
+
+Then test through systemd so permissions, `PATH`, and systemd hardening (`NoNewPrivileges=true`, `PrivateTmp=true`, `PrivateDevices=true`) match scheduled timer runs:
+
+```bash
+sudo systemctl start --no-block restic-backup.service && sudo journalctl -u restic-backup.service -f
+```
 
 ### Exit codes & mounted disks / monitoring
 
