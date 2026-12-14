@@ -17,6 +17,7 @@ ExecStart=/usr/local/bin/restic-backup run
 
 # Provides /var/cache/restic for RESTIC_CACHE_DIR and private /run/restic-backup
 CacheDirectory=restic
+CacheDirectoryMode=0700
 RuntimeDirectory=restic-backup
 RuntimeDirectoryMode=0700
 
@@ -25,10 +26,11 @@ Nice=10
 IOSchedulingClass=idle
 CPUSchedulingPolicy=batch
 
-# Basic hardening (hooks needing host /tmp sockets or SUID binaries like sudo
-# should use runuser/su or override these in a systemd drop-in)
+# Basic hardening (hooks needing host /tmp sockets, raw device nodes, or SUID
+# binaries like sudo should use runuser/su or override these in a drop-in)
 UMask=0077
 PrivateTmp=true
+PrivateDevices=true
 NoNewPrivileges=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
@@ -36,6 +38,8 @@ ProtectKernelLogs=true
 ProtectControlGroups=true
 ProtectClock=true
 ProtectHostname=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 RestrictSUIDSGID=true
 RestrictRealtime=true
 LockPersonality=true
+SystemCallArchitectures=native

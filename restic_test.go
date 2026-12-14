@@ -1,14 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ProtonMail/go-crypto/openpgp"
+	"github.com/ProtonMail/go-crypto/openpgp/armor"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -238,5 +244,181 @@ func TestVerifySHA256Hex(t *testing.T) {
 	}
 	if err := verifySHA256Hex([]byte("tampered"), hexSum, "restic"); err == nil {
 		t.Error("expected mismatch to fail")
+	}
+}
+
+func exportPublicKeyArmored(t *testing.T, entity *openpgp.Entity) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w, err := armor.Encode(&buf, openpgp.PublicKeyType, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := entity.Serialize(w); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func exportPublicKeyBinary(t *testing.T, entity *openpgp.Entity) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := entity.Serialize(&buf); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestEmbeddedResticReleaseKey(t *testing.T) {
+	keyring, err := parseOpenPGPKeyRing(resticReleasePublicKey)
+	if err != nil {
+		t.Fatalf("parseOpenPGPKeyRing(resticReleasePublicKey) failed: %v", err)
+	}
+	if len(keyring) != 1 {
+		t.Fatalf("len(keyring) = %d, want 1", len(keyring))
+	}
+	gotFP := hex.EncodeToString(keyring[0].PrimaryKey.Fingerprint)
+	if gotFP != resticReleaseKeyFingerprint {
+		t.Errorf("embedded key fingerprint = %s, want %s", gotFP, resticReleaseKeyFingerprint)
+	}
+}
+
+func TestVerifyPGPSignature(t *testing.T) {
+	trusted, err := openpgp.NewEntity("Test Signer", "", "test@example.com", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	untrusted, err := openpgp.NewEntity("Other Signer", "", "other@example.com", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	armoredKey := exportPublicKeyArmored(t, trusted)
+	binaryKey := exportPublicKeyBinary(t, trusted)
+	untrustedKey := exportPublicKeyArmored(t, untrusted)
+
+	armoredRing, err := parseOpenPGPKeyRing(armoredKey)
+	if err != nil {
+		t.Fatalf("parse armored keyring: %v", err)
+	}
+	binaryRing, err := parseOpenPGPKeyRing(binaryKey)
+	if err != nil {
+		t.Fatalf("parse binary keyring: %v", err)
+	}
+	untrustedRing, err := parseOpenPGPKeyRing(untrustedKey)
+	if err != nil {
+		t.Fatalf("parse untrusted keyring: %v", err)
+	}
+
+	sums := []byte("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  restic_0.18.1_linux_amd64.bz2\n")
+	var sigBuf bytes.Buffer
+	if err := openpgp.ArmoredDetachSign(&sigBuf, trusted, bytes.NewReader(sums), nil); err != nil {
+		t.Fatal(err)
+	}
+	sig := sigBuf.Bytes()
+
+	if err := verifyPGPSignature(armoredRing, sums, sig); err != nil {
+		t.Errorf("verifyPGPSignature(armored) failed: %v", err)
+	}
+	if err := verifyPGPSignature(binaryRing, sums, sig); err != nil {
+		t.Errorf("verifyPGPSignature(binary) failed: %v", err)
+	}
+
+	tamperedSums := append([]byte(nil), sums...)
+	tamperedSums[0] = 'f'
+	if err := verifyPGPSignature(armoredRing, tamperedSums, sig); err == nil {
+		t.Error("expected tampered SHA256SUMS to fail signature verification")
+	}
+
+	tamperedSig := bytes.Replace(sig, []byte("A"), []byte("B"), 1)
+	if bytes.Equal(tamperedSig, sig) {
+		tamperedSig = bytes.Replace(sig, []byte("B"), []byte("C"), 1)
+	}
+	if err := verifyPGPSignature(armoredRing, sums, tamperedSig); err == nil {
+		t.Error("expected tampered signature to fail verification")
+	}
+
+	if err := verifyPGPSignature(untrustedRing, sums, sig); err == nil {
+		t.Error("expected untrusted keyring to fail signature verification")
+	}
+}
+
+func TestLoadKeyringFileSecurity(t *testing.T) {
+	entity, err := openpgp.NewEntity("Keyring Owner", "", "owner@example.com", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	armoredKey := exportPublicKeyArmored(t, entity)
+	binaryKey := exportPublicKeyBinary(t, entity)
+
+	dir := t.TempDir()
+	euid := os.Geteuid()
+
+	armoredPath := filepath.Join(dir, "key.asc")
+	if err := os.WriteFile(armoredPath, armoredKey, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if ring, err := loadKeyringFile(armoredPath, euid); err != nil || len(ring) != 1 {
+		t.Errorf("loadKeyringFile(armored 0644) = (%d keys, %v), want 1 key", len(ring), err)
+	}
+
+	binaryPath := filepath.Join(dir, "key.gpg")
+	if err := os.WriteFile(binaryPath, binaryKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ring, err := loadKeyringFile(binaryPath, euid); err != nil || len(ring) != 1 {
+		t.Errorf("loadKeyringFile(binary 0600) = (%d keys, %v), want 1 key", len(ring), err)
+	}
+
+	// Symlink keyring rejected.
+	symPath := filepath.Join(dir, "key-link.gpg")
+	if err := os.Symlink(binaryPath, symPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadKeyringFile(symPath, euid); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("expected symlink error, got %v", err)
+	}
+
+	// Group-writable keyring rejected.
+	writableKey := filepath.Join(dir, "writable.gpg")
+	if err := os.WriteFile(writableKey, binaryKey, 0o664); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(writableKey, 0o664)
+	if _, err := loadKeyringFile(writableKey, euid); err == nil || !strings.Contains(err.Error(), "writable") {
+		t.Errorf("expected writable keyring error, got %v", err)
+	}
+
+	// Keyring in group/world-writable directory rejected.
+	writableDir := filepath.Join(dir, "writabledir")
+	if err := os.Mkdir(writableDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(writableDir, 0o777)
+	inWritable := filepath.Join(writableDir, "key.gpg")
+	if err := os.WriteFile(inWritable, binaryKey, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadKeyringFile(inWritable, euid); err == nil || !strings.Contains(err.Error(), "writable") {
+		t.Errorf("expected writable directory error, got %v", err)
+	}
+
+	// Non-root owner rejected when euid == 0.
+	if euid != 0 {
+		if _, err := loadKeyringFile(binaryPath, 0); err == nil || !strings.Contains(err.Error(), "owned by root") {
+			t.Errorf("expected root ownership error for euid 0, got %v", err)
+		}
+	}
+
+	// Invalid keyring content rejected.
+	badKey := filepath.Join(dir, "bad.gpg")
+	if err := os.WriteFile(badKey, []byte("not a valid pgp keyring"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadKeyringFile(badKey, euid); err == nil {
+		t.Error("expected invalid keyring content to fail")
 	}
 }

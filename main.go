@@ -24,7 +24,8 @@ Commands:
   install restic     Download and install restic from GitHub, if it is missing (root)
   install files      Install binary, config, systemd units and schedule;
                      reload systemd only if something changed (root)
-  install            Both of the above (root)
+  install            Install restic and files (does not enable the timer) (root)
+  enable             Apply schedule, enable and start the systemd timer (root)
   schedule           Apply BACKUP_SCHEDULE from the config to the timer (root)
   version            Print version information
 
@@ -90,7 +91,7 @@ func main() {
 			flag.Usage()
 			os.Exit(2)
 		}
-	case "run", "init", "schedule", "version":
+	case "run", "init", "enable", "schedule", "version":
 		if len(args) > 0 {
 			flag.Usage()
 			os.Exit(2)
@@ -113,6 +114,8 @@ func main() {
 		err = runExec(ctx, *configPath, args)
 	case "install":
 		err = runInstall(ctx, *configPath, args)
+	case "enable":
+		err = runEnable(ctx, *configPath)
 	case "schedule":
 		err = runSchedule(ctx, *configPath)
 	case "version":

@@ -197,8 +197,8 @@ func TestConfigEnvironAndPassword(t *testing.T) {
 		t.Error("expected error for invalid RESTIC_INSECURE_NO_PASSWORD")
 	}
 	t.Setenv("RESTIC_INSECURE_NO_PASSWORD", "true")
-	if allow, err := (Config{}).allowInsecureNoPassword(); err != nil || !allow {
-		t.Errorf("env allowInsecureNoPassword() = (%v, %v), want (true, nil)", allow, err)
+	if allow, err := (Config{}).allowInsecureNoPassword(); err != nil || allow {
+		t.Errorf("caller env allowInsecureNoPassword() = (%v, %v), want (false, nil)", allow, err)
 	}
 	if allow, err := (Config{"RESTIC_INSECURE_NO_PASSWORD": "false"}).allowInsecureNoPassword(); err != nil || allow {
 		t.Errorf("config override allowInsecureNoPassword() = (%v, %v), want (false, nil)", allow, err)
@@ -214,6 +214,9 @@ func TestConfigEnvironAndPassword(t *testing.T) {
 		t.Error("expected error for invalid HOOK_INHERIT_SECRETS")
 	}
 	t.Setenv("HOOK_INHERIT_SECRETS", "true")
+	if inherit, err := (Config{}).hookInheritSecrets(); err != nil || inherit {
+		t.Errorf("caller env hookInheritSecrets() = (%v, %v), want (false, nil)", inherit, err)
+	}
 	if inherit, err := (Config{"HOOK_INHERIT_SECRETS": "false"}).hookInheritSecrets(); err != nil || inherit {
 		t.Errorf("config override hookInheritSecrets() = (%v, %v), want (false, nil)", inherit, err)
 	}
@@ -290,6 +293,33 @@ func TestConfigPermissionsAndOwnership(t *testing.T) {
 	dirPath := t.TempDir()
 	if _, err := loadConfig(dirPath); err == nil || !strings.Contains(err.Error(), "regular file") {
 		t.Errorf("loadConfig(dir) expected regular file error, got %v", err)
+	}
+
+	// Symlink config file rejected.
+	symTarget := filepath.Join(t.TempDir(), "real.env")
+	if err := os.WriteFile(symTarget, []byte("RESTIC_REPOSITORY=/backup/restic\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symCfg := filepath.Join(t.TempDir(), "link.env")
+	if err := os.Symlink(symTarget, symCfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadConfig(symCfg); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Errorf("loadConfig(symlink) expected symlink error, got %v", err)
+	}
+
+	// Config inside a group/world-writable directory rejected.
+	writableDir := filepath.Join(t.TempDir(), "writable")
+	if err := os.Mkdir(writableDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(writableDir, 0o777)
+	inWritable := filepath.Join(writableDir, "restic.env")
+	if err := os.WriteFile(inWritable, []byte("RESTIC_REPOSITORY=/backup/restic\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadConfig(inWritable); err == nil || !strings.Contains(err.Error(), "writable") {
+		t.Errorf("loadConfig(writable dir) expected writable error, got %v", err)
 	}
 
 	if err := checkConfigFileInfo("/etc/restic/restic.env", fakeFileInfo{name: "restic.env", mode: 0o600, uid: 1000}, 0); err == nil || !strings.Contains(err.Error(), "owned by root") {

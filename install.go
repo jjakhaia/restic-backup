@@ -26,6 +26,7 @@ const (
 var dropinPath = filepath.Join(unitDir, timerName+".d", "schedule.conf")
 
 type calendarValidator func(ctx context.Context, schedule string) error
+type systemctlRunner func(ctx context.Context, args ...string) error
 
 func requireRoot() error {
 	if os.Geteuid() != 0 {
@@ -34,7 +35,8 @@ func requireRoot() error {
 	return nil
 }
 
-// runInstall dispatches `install [restic|files]`. Without a target it does both.
+// runInstall dispatches `install [restic|files]`. Without a target it installs
+// restic and files without enabling the timer.
 func runInstall(ctx context.Context, configPath string, args []string) error {
 	if len(args) > 1 {
 		return errors.New("usage: install [restic|files]")
@@ -92,7 +94,10 @@ func installFiles(ctx context.Context, configPath string) error {
 	if err := os.MkdirAll(filepath.Dir(absConfig), 0o700); err != nil {
 		return err
 	}
-	if fi, err := os.Stat(absConfig); err == nil {
+	if err := checkSafeDirTree(filepath.Dir(absConfig), os.Geteuid()); err != nil {
+		return err
+	}
+	if fi, err := os.Lstat(absConfig); err == nil {
 		if err := checkConfigFileInfo(absConfig, fi, os.Geteuid()); err != nil {
 			return err
 		}
@@ -187,6 +192,15 @@ func runSchedule(ctx context.Context, configPath string) error {
 	return reloadIfChanged(ctx, changed)
 }
 
+// runEnable applies BACKUP_SCHEDULE from configPath, enables and starts the
+// systemd timer, and prints the next scheduled run.
+func runEnable(ctx context.Context, configPath string) error {
+	if err := requireRoot(); err != nil {
+		return err
+	}
+	return enableTimerWith(ctx, configPath, unitDir, dropinPath, validateCalendar, systemctl)
+}
+
 // applySchedule writes BACKUP_SCHEDULE into the timer drop-in, or removes the
 // drop-in if it is empty. It reports whether anything changed.
 func applySchedule(ctx context.Context, configPath string) (bool, error) {
@@ -226,14 +240,50 @@ func validateCalendar(ctx context.Context, schedule string) error {
 	if strings.HasPrefix(strings.TrimSpace(schedule), "-") {
 		return fmt.Errorf("invalid BACKUP_SCHEDULE %q: must not start with '-'", schedule)
 	}
-	out, err := exec.CommandContext(ctx, "systemd-analyze", "calendar", "--", schedule).CombinedOutput()
+	bin, err := lookPathSafe("systemd-analyze")
 	if err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
 			return fmt.Errorf("systemd-analyze not found in PATH: %w", err)
 		}
+		return fmt.Errorf("systemd-analyze: %w", err)
+	}
+	out, err := exec.CommandContext(ctx, bin, "calendar", "--", schedule).CombinedOutput()
+	if err != nil {
 		return fmt.Errorf("invalid BACKUP_SCHEDULE %q: %s", schedule, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+func enableTimerWith(ctx context.Context, configPath, targetUnitDir, targetDropin string, validate calendarValidator, runSystemctl systemctlRunner) error {
+	for _, name := range []string{serviceName, timerName} {
+		p := filepath.Join(targetUnitDir, name)
+		if _, err := os.Stat(p); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("%s is not installed (run `restic-backup install files` first)", p)
+			}
+			return err
+		}
+	}
+
+	scheduleChanged, err := applyScheduleTo(ctx, configPath, targetDropin, validate)
+	if err != nil {
+		return err
+	}
+	if scheduleChanged {
+		fmt.Println("==> Reloading systemd")
+		if err := runSystemctl(ctx, "daemon-reload"); err != nil {
+			return err
+		}
+		if err := runSystemctl(ctx, "try-restart", timerName); err != nil {
+			return err
+		}
+	}
+
+	fmt.Printf("==> Enabling and starting %s\n", timerName)
+	if err := runSystemctl(ctx, "enable", "--now", timerName); err != nil {
+		return err
+	}
+	return runSystemctl(ctx, "list-timers", timerName, "--no-pager")
 }
 
 // reloadIfChanged reloads systemd and restarts the timer (only if it is
@@ -254,7 +304,11 @@ func reloadIfChanged(ctx context.Context, changed bool) error {
 }
 
 func systemctl(ctx context.Context, args ...string) error {
-	cmd := exec.CommandContext(ctx, "systemctl", args...)
+	bin, err := lookPathSafe("systemctl")
+	if err != nil {
+		return fmt.Errorf("systemctl %v: %w", args, err)
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("systemctl %v: %w", args, err)

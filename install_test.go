@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -186,4 +187,195 @@ func TestApplyScheduleTo(t *testing.T) {
 			t.Errorf("expected flag rejection in validateCalendar for %q", flag)
 		}
 	}
+}
+
+func TestRunInstallTargetValidation(t *testing.T) {
+	ctx := context.Background()
+	cfgPath := filepath.Join(t.TempDir(), "restic.env")
+
+	for _, target := range []string{"bogus", "enable"} {
+		if err := runInstall(ctx, cfgPath, []string{target}); err == nil || !strings.Contains(err.Error(), "unknown install target") {
+			t.Errorf("target %q: got err=%v, want unknown install target error", target, err)
+		}
+	}
+	if err := runInstall(ctx, cfgPath, []string{"restic", "files"}); err == nil || !strings.Contains(err.Error(), "usage: install [restic|files]") {
+		t.Errorf("got err=%v, want usage error", err)
+	}
+}
+
+func TestEnableTimerWith(t *testing.T) {
+	accept := func(_ context.Context, _ string) error { return nil }
+	reject := func(_ context.Context, s string) error { return errors.New("bad calendar: " + s) }
+
+	t.Run("missing unit files", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "restic.env")
+		if err := os.WriteFile(cfgPath, []byte("RESTIC_REPOSITORY=/backup/restic\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		unitDir := filepath.Join(dir, "systemd")
+		if err := os.MkdirAll(unitDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(unitDir, serviceName), []byte("[Unit]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var calls [][]string
+		runner := func(_ context.Context, args ...string) error {
+			calls = append(calls, args)
+			return nil
+		}
+
+		err := enableTimerWith(context.Background(), cfgPath, unitDir, filepath.Join(unitDir, timerName+".d", "schedule.conf"), accept, runner)
+		if err == nil || !strings.Contains(err.Error(), "install files") {
+			t.Fatalf("got err=%v, want error mentioning install files", err)
+		}
+		if len(calls) != 0 {
+			t.Fatalf("expected 0 systemctl calls, got %v", calls)
+		}
+	})
+
+	t.Run("installed units and empty schedule", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "restic.env")
+		if err := os.WriteFile(cfgPath, []byte("RESTIC_REPOSITORY=/backup/restic\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		unitDir := filepath.Join(dir, "systemd")
+		if err := os.MkdirAll(unitDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{serviceName, timerName} {
+			if err := os.WriteFile(filepath.Join(unitDir, name), []byte("[Unit]\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		var calls [][]string
+		runner := func(_ context.Context, args ...string) error {
+			calls = append(calls, args)
+			return nil
+		}
+
+		if err := enableTimerWith(context.Background(), cfgPath, unitDir, filepath.Join(unitDir, timerName+".d", "schedule.conf"), accept, runner); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := [][]string{
+			{"enable", "--now", timerName},
+			{"list-timers", timerName, "--no-pager"},
+		}
+		if !slices.EqualFunc(calls, want, slices.Equal) {
+			t.Fatalf("systemctl calls = %v, want %v", calls, want)
+		}
+	})
+
+	t.Run("schedule changed reloads before enable", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "restic.env")
+		if err := os.WriteFile(cfgPath, []byte("BACKUP_SCHEDULE=\"*-*-* 03:30:00\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		unitDir := filepath.Join(dir, "systemd")
+		if err := os.MkdirAll(unitDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{serviceName, timerName} {
+			if err := os.WriteFile(filepath.Join(unitDir, name), []byte("[Unit]\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dropin := filepath.Join(unitDir, timerName+".d", "schedule.conf")
+
+		var calls [][]string
+		runner := func(_ context.Context, args ...string) error {
+			calls = append(calls, args)
+			return nil
+		}
+
+		if err := enableTimerWith(context.Background(), cfgPath, unitDir, dropin, accept, runner); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if _, err := os.Stat(dropin); err != nil {
+			t.Fatalf("expected dropin written: %v", err)
+		}
+		want := [][]string{
+			{"daemon-reload"},
+			{"try-restart", timerName},
+			{"enable", "--now", timerName},
+			{"list-timers", timerName, "--no-pager"},
+		}
+		if !slices.EqualFunc(calls, want, slices.Equal) {
+			t.Fatalf("systemctl calls = %v, want %v", calls, want)
+		}
+	})
+
+	t.Run("invalid schedule aborts before systemctl", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "restic.env")
+		if err := os.WriteFile(cfgPath, []byte("BACKUP_SCHEDULE=bogus\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		unitDir := filepath.Join(dir, "systemd")
+		if err := os.MkdirAll(unitDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{serviceName, timerName} {
+			if err := os.WriteFile(filepath.Join(unitDir, name), []byte("[Unit]\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		var calls [][]string
+		runner := func(_ context.Context, args ...string) error {
+			calls = append(calls, args)
+			return nil
+		}
+
+		err := enableTimerWith(context.Background(), cfgPath, unitDir, filepath.Join(unitDir, timerName+".d", "schedule.conf"), reject, runner)
+		if err == nil || !strings.Contains(err.Error(), "bad calendar: bogus") {
+			t.Fatalf("got err=%v, want bad calendar error", err)
+		}
+		if len(calls) != 0 {
+			t.Fatalf("expected 0 systemctl calls, got %v", calls)
+		}
+	})
+
+	t.Run("enable failure stops before list-timers", func(t *testing.T) {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "restic.env")
+		if err := os.WriteFile(cfgPath, []byte("RESTIC_REPOSITORY=/backup/restic\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		unitDir := filepath.Join(dir, "systemd")
+		if err := os.MkdirAll(unitDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{serviceName, timerName} {
+			if err := os.WriteFile(filepath.Join(unitDir, name), []byte("[Unit]\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		var calls [][]string
+		enableErr := errors.New("systemctl enable failed")
+		runner := func(_ context.Context, args ...string) error {
+			calls = append(calls, args)
+			if len(args) > 0 && args[0] == "enable" {
+				return enableErr
+			}
+			return nil
+		}
+
+		err := enableTimerWith(context.Background(), cfgPath, unitDir, filepath.Join(unitDir, timerName+".d", "schedule.conf"), accept, runner)
+		if !errors.Is(err, enableErr) {
+			t.Fatalf("got err=%v, want %v", err, enableErr)
+		}
+		want := [][]string{
+			{"enable", "--now", timerName},
+		}
+		if !slices.EqualFunc(calls, want, slices.Equal) {
+			t.Fatalf("systemctl calls = %v, want %v", calls, want)
+		}
+	})
 }

@@ -88,6 +88,37 @@ func TestAcquireBackupLock(t *testing.T) {
 			t.Errorf("lock file mode = %04o, want 0600", lfi.Mode().Perm())
 		}
 	})
+
+	t.Run("falls_back_to_user_cache_dir_before_tmp", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("UserCacheDir fallback test applies to non-root")
+		}
+		fakeHome := t.TempDir()
+		t.Setenv("XDG_RUNTIME_DIR", "")
+		t.Setenv("XDG_CACHE_HOME", "")
+		t.Setenv("HOME", fakeHome)
+
+		expectedCacheDir, err := os.UserCacheDir()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cfg := Config{"RESTIC_REPOSITORY": "/backup/restic"}
+		unlock, err := acquireBackupLock(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unlock()
+
+		lockDir := filepath.Join(expectedCacheDir, "restic-backup")
+		fi, err := os.Lstat(lockDir)
+		if err != nil {
+			t.Fatalf("expected lock dir in %s: %v", lockDir, err)
+		}
+		if fi.Mode().Perm() != 0o700 {
+			t.Errorf("lock dir mode = %04o, want 0700", fi.Mode().Perm())
+		}
+	})
 }
 
 func TestLockSecurityChecks(t *testing.T) {
@@ -134,5 +165,15 @@ func TestLockSecurityChecks(t *testing.T) {
 	_ = os.Chmod(badDir, 0o755)
 	if err := ensurePrivateDir(badDir, os.Geteuid()); err == nil || !strings.Contains(err.Error(), "insecure permissions") {
 		t.Errorf("expected insecure permissions error for 0755 dir, got %v", err)
+	}
+
+	// acquireLock refuses lock file inside a group/world-writable directory.
+	writableDir := filepath.Join(dir, "writable")
+	if err := os.Mkdir(writableDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(writableDir, 0o777)
+	if _, err := acquireLock(filepath.Join(writableDir, "test.lock")); err == nil || !strings.Contains(err.Error(), "writable") {
+		t.Errorf("expected writable directory error for acquireLock, got %v", err)
 	}
 }

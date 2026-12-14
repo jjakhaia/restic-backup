@@ -39,6 +39,13 @@ func acquireLock(path string) (func(), error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("locking %s: %w", path, err)
 	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("locking %s: %w", path, err)
+	}
+	if err := checkSafeDirTree(filepath.Dir(absPath), os.Geteuid()); err != nil {
+		return nil, fmt.Errorf("locking %s: %w", path, err)
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("locking %s: %w", path, err)
@@ -76,8 +83,8 @@ func acquireLock(path string) (func(), error) {
 // acquireBackupLock prevents concurrent restic-backup runs on the same
 // repository. LOCK_FILE="none" disables locking; a non-empty LOCK_FILE sets an
 // explicit path; otherwise a per-repository lock is placed in a private 0700
-// runtime directory (/run/restic-backup for root, $XDG_RUNTIME_DIR/restic-backup
-// or a per-UID temp dir otherwise).
+// runtime directory (/run/restic-backup for root, $XDG_RUNTIME_DIR/restic-backup,
+// os.UserCacheDir()/restic-backup, or a per-UID temp dir otherwise).
 func acquireBackupLock(cfg Config) (func(), error) {
 	lockPath := cfg["LOCK_FILE"]
 	if lockPath == "none" {
@@ -112,6 +119,21 @@ func acquireBackupLock(cfg Config) (func(), error) {
 			return nil, err
 		}
 		return acquireLock(filepath.Join(dir, name))
+	}
+
+	if cacheDir, err := os.UserCacheDir(); err == nil && cacheDir != "" {
+		dir := filepath.Join(cacheDir, "restic-backup")
+		if err := ensurePrivateDir(dir, euid); err == nil {
+			unlock, err := acquireLock(filepath.Join(dir, name))
+			if err == nil {
+				return unlock, nil
+			}
+			if !errors.Is(err, os.ErrPermission) && !errors.Is(err, syscall.EROFS) {
+				return nil, err
+			}
+		} else if !errors.Is(err, os.ErrPermission) && !errors.Is(err, syscall.EROFS) {
+			return nil, err
+		}
 	}
 
 	dir := filepath.Join(os.TempDir(), fmt.Sprintf("restic-backup-%d", euid))

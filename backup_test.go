@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -632,9 +633,15 @@ AFTER_HOOKS=/hooks/post.sh
 
 	t.Run("hook_secrets_scrubbed_by_default_and_opt_in", func(t *testing.T) {
 		cfgPath := writeTestEnv(t, `
-RESTIC_REPOSITORY=/backup/restic
+RESTIC_REPOSITORY=rest:https://user:pass@backup.example.com/repo
+HTTPS_PROXY=http://u:p@proxy:8080
 RESTIC_PASSWORD=super-secret
+RESTIC_REPOSITORY_FILE=/etc/restic/repo
 AWS_SECRET_ACCESS_KEY=aws-secret
+AWS_SHARED_CREDENTIALS_FILE=/etc/aws/creds
+B2_APPLICATION_KEY=b2-secret
+RCLONE_CONFIG_REMOTE_PASS=rclone-secret
+SSH_AUTH_SOCK=/tmp/ssh.sock
 CUSTOM_API_KEY=api-secret
 CUSTOM_VAR=visible
 BACKUP_DIRS=/etc
@@ -662,14 +669,23 @@ AFTER_HOOKS=/hooks/post.sh
 		if v, ok := envValue(resticEnv, "RESTIC_PASSWORD"); !ok || v != "super-secret" {
 			t.Errorf("restic should still receive RESTIC_PASSWORD, got (%q, %v)", v, ok)
 		}
+		scrubbedKeys := []string{
+			"RESTIC_REPOSITORY",
+			"HTTPS_PROXY",
+			"RESTIC_PASSWORD",
+			"RESTIC_REPOSITORY_FILE",
+			"AWS_SECRET_ACCESS_KEY",
+			"AWS_SHARED_CREDENTIALS_FILE",
+			"B2_APPLICATION_KEY",
+			"RCLONE_CONFIG_REMOTE_PASS",
+			"SSH_AUTH_SOCK",
+			"CUSTOM_API_KEY",
+		}
 		for _, env := range [][]string{beforeEnv, afterEnv} {
-			for _, secretKey := range []string{"RESTIC_PASSWORD", "AWS_SECRET_ACCESS_KEY", "CUSTOM_API_KEY"} {
+			for _, secretKey := range scrubbedKeys {
 				if _, ok := envValue(env, secretKey); ok {
 					t.Errorf("hook env unexpectedly leaked %s", secretKey)
 				}
-			}
-			if v, ok := envValue(env, "RESTIC_REPOSITORY"); !ok || v != "/backup/restic" {
-				t.Errorf("hook env missing RESTIC_REPOSITORY, got (%q, %v)", v, ok)
 			}
 			if v, ok := envValue(env, "CUSTOM_VAR"); !ok || v != "visible" {
 				t.Errorf("hook env missing CUSTOM_VAR, got (%q, %v)", v, ok)
@@ -679,10 +695,38 @@ AFTER_HOOKS=/hooks/post.sh
 			t.Errorf("after hook missing BACKUP_STATUS=ok, got (%q, %v)", v, ok)
 		}
 
-		optInPath := writeTestEnv(t, `
+		// Non-credential RESTIC_REPOSITORY and HTTPS_PROXY remain visible to hooks.
+		plainCfgPath := writeTestEnv(t, `
 RESTIC_REPOSITORY=/backup/restic
+HTTPS_PROXY=http://proxy:8080
 RESTIC_PASSWORD=super-secret
+BACKUP_DIRS=/etc
+BEFORE_HOOKS=/hooks/pre.sh
+`)
+		var plainEnv []string
+		if err := runBackupWithHooks(context.Background(), plainCfgPath, runRestic, func(_ context.Context, env []string, _ string) error {
+			plainEnv = env
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if v, ok := envValue(plainEnv, "RESTIC_REPOSITORY"); !ok || v != "/backup/restic" {
+			t.Errorf("hook env missing plain RESTIC_REPOSITORY, got (%q, %v)", v, ok)
+		}
+		if v, ok := envValue(plainEnv, "HTTPS_PROXY"); !ok || v != "http://proxy:8080" {
+			t.Errorf("hook env missing plain HTTPS_PROXY, got (%q, %v)", v, ok)
+		}
+
+		optInPath := writeTestEnv(t, `
+RESTIC_REPOSITORY=rest:https://user:pass@backup.example.com/repo
+HTTPS_PROXY=http://u:p@proxy:8080
+RESTIC_PASSWORD=super-secret
+RESTIC_REPOSITORY_FILE=/etc/restic/repo
 AWS_SECRET_ACCESS_KEY=aws-secret
+AWS_SHARED_CREDENTIALS_FILE=/etc/aws/creds
+B2_APPLICATION_KEY=b2-secret
+RCLONE_CONFIG_REMOTE_PASS=rclone-secret
+SSH_AUTH_SOCK=/tmp/ssh.sock
 CUSTOM_API_KEY=api-secret
 HOOK_INHERIT_SECRETS=true
 BACKUP_DIRS=/etc
@@ -695,7 +739,7 @@ BEFORE_HOOKS=/hooks/pre.sh
 		}); err != nil {
 			t.Fatal(err)
 		}
-		for _, secretKey := range []string{"RESTIC_PASSWORD", "AWS_SECRET_ACCESS_KEY", "CUSTOM_API_KEY"} {
+		for _, secretKey := range scrubbedKeys {
 			if _, ok := envValue(inheritedEnv, secretKey); !ok {
 				t.Errorf("expected %s when HOOK_INHERIT_SECRETS=true", secretKey)
 			}
@@ -769,6 +813,95 @@ func TestValidateHookExecutable(t *testing.T) {
 	if euid != 0 {
 		if err := validateHookExecutable(hookPath, 0); err == nil || !strings.Contains(err.Error(), "owned by root") {
 			t.Errorf("expected root ownership error for euid 0, got %v", err)
+		}
+	}
+
+	// Writable grandparent/ancestor directory (non-sticky 0777 above a 0755 child dir) rejected.
+	grandParent := filepath.Join(dir, "grand")
+	if err := os.Mkdir(grandParent, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(grandParent, 0o777)
+	safeChild := filepath.Join(grandParent, "safechild")
+	if err := os.Mkdir(safeChild, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	inGrandWritable := filepath.Join(safeChild, "hook.sh")
+	if err := os.WriteFile(inGrandWritable, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateHookExecutable(inGrandWritable, euid); err == nil || !strings.Contains(err.Error(), "writable") {
+		t.Errorf("expected writable ancestor error, got %v", err)
+	}
+
+	// Symlinked parent directory pointing to a writable directory rejected.
+	symParent := filepath.Join(dir, "symparent")
+	if err := os.Symlink(writableDir, symParent); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateHookExecutable(filepath.Join(symParent, "hook.sh"), euid); err == nil || !strings.Contains(err.Error(), "writable") {
+		t.Errorf("expected writable symlink target dir error, got %v", err)
+	}
+
+	// Symlink loop rejected.
+	loopA := filepath.Join(dir, "loopA")
+	loopB := filepath.Join(dir, "loopB")
+	if err := os.Symlink(loopB, loopA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(loopA, loopB); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateHookExecutable(loopA, euid); err == nil || !strings.Contains(err.Error(), "symbolic links") {
+		t.Errorf("expected symlink loop error, got %v", err)
+	}
+}
+
+func TestLookPathSafeForEUID(t *testing.T) {
+	dir := t.TempDir()
+	pathDir := filepath.Join(dir, "pathbin")
+	trustedDir := filepath.Join(dir, "trustedbin")
+	if err := os.MkdirAll(pathDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(trustedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	pathBin := filepath.Join(pathDir, "mytool")
+	if err := os.WriteFile(pathBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("PATH", pathDir)
+
+	// euid == 0 ignores PATH and returns exec.ErrNotFound when absent from trustedDirs.
+	if _, err := lookPathSafeForEUID("mytool", 0, []string{trustedDir}); !errors.Is(err, exec.ErrNotFound) {
+		t.Errorf("expected exec.ErrNotFound for root when absent from trustedDirs, got %v", err)
+	}
+
+	// euid == 0 rejects non-root-owned binary found inside trustedDirs.
+	if os.Geteuid() != 0 {
+		trustedBin := filepath.Join(trustedDir, "mytool")
+		if err := os.WriteFile(trustedBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := lookPathSafeForEUID("mytool", 0, []string{trustedDir}); err == nil || !strings.Contains(err.Error(), "owned by root") {
+			t.Errorf("expected root ownership error for binary in trustedDirs, got %v", err)
+		}
+	}
+
+	// Non-root resolves via PATH and validates permissions.
+	if euid := os.Geteuid(); euid != 0 {
+		got, err := lookPathSafeForEUID("mytool", euid, nil)
+		if err != nil || got != pathBin {
+			t.Fatalf("lookPathSafeForEUID(non-root) = (%q, %v), want (%q, nil)", got, err, pathBin)
+		}
+		if err := os.Chmod(pathBin, 0o775); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := lookPathSafeForEUID("mytool", euid, nil); err == nil || !strings.Contains(err.Error(), "writable") {
+			t.Errorf("expected writable binary error for non-root, got %v", err)
 		}
 	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -38,8 +39,18 @@ func checkConfigFileInfo(path string, fi os.FileInfo, euid int) error {
 // loadConfig reads a simple env file: KEY=VALUE per line, optional export
 // prefix, # comments, and optional single or double quotes around the value.
 func loadConfig(path string) (Config, error) {
-	f, err := os.Open(path)
+	absPath, err := filepath.Abs(path)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkSafeDirTree(filepath.Dir(absPath), os.Geteuid()); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("%s: config must not be a symlink", path)
+		}
 		return nil, err
 	}
 	defer f.Close()
@@ -172,11 +183,11 @@ func parseBoolSetting(key, raw string) (bool, error) {
 }
 
 func (c Config) allowInsecureNoPassword() (bool, error) {
-	return parseBoolSetting("RESTIC_INSECURE_NO_PASSWORD", c.effectiveEnv("RESTIC_INSECURE_NO_PASSWORD"))
+	return parseBoolSetting("RESTIC_INSECURE_NO_PASSWORD", c["RESTIC_INSECURE_NO_PASSWORD"])
 }
 
 func (c Config) hookInheritSecrets() (bool, error) {
-	return parseBoolSetting("HOOK_INHERIT_SECRETS", c.effectiveEnv("HOOK_INHERIT_SECRETS"))
+	return parseBoolSetting("HOOK_INHERIT_SECRETS", c["HOOK_INHERIT_SECRETS"])
 }
 
 // environ returns the current environment overridden by config values, so that

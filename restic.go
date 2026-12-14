@@ -21,7 +21,10 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
+
+	"github.com/ProtonMail/go-crypto/openpgp"
 )
 
 const (
@@ -59,7 +62,7 @@ func checkHTTPSRedirect(req *http.Request, via []*http.Request) error {
 // against SHA256SUMS and installs it. It does nothing if restic >= 0.17 is
 // already in PATH.
 func installRestic(ctx context.Context) error {
-	if path, err := exec.LookPath("restic"); err == nil {
+	if path, err := lookPathSafe("restic"); err == nil {
 		out, err := exec.CommandContext(ctx, path, "version").Output()
 		if err == nil {
 			verStr := strings.TrimSpace(string(out))
@@ -69,6 +72,8 @@ func installRestic(ctx context.Context) error {
 			}
 			fmt.Printf("==> Found older restic at %s (%s); installing latest to %s\n", path, verStr, resticPath)
 		}
+	} else if !errors.Is(err, exec.ErrNotFound) {
+		return fmt.Errorf("existing restic failed security check: %w", err)
 	}
 	if runtime.GOOS != "linux" {
 		return fmt.Errorf("automatic restic install only supports linux, not %s", runtime.GOOS)
@@ -119,17 +124,23 @@ func installRestic(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		sig, err := downloadWithClientLimit(ctx, httpClient, base+"/SHA256SUMS.asc", maxMetadataBytes)
+		if err != nil {
+			return err
+		}
+		var keyring openpgp.EntityList
 		if gpgKeyring != "" {
-			fmt.Println("==> Verifying SHA256SUMS GPG signature")
-			sig, err := downloadWithClientLimit(ctx, httpClient, base+"/SHA256SUMS.asc", maxMetadataBytes)
-			if err != nil {
-				return err
-			}
-			if err := verifyGPGSignature(ctx, gpgKeyring, sums, sig); err != nil {
-				return err
-			}
+			fmt.Println("==> Loading custom OpenPGP keyring")
+			keyring, err = loadKeyringFile(gpgKeyring, os.Geteuid())
 		} else {
-			fmt.Fprintln(os.Stderr, "WARNING: SHA256SUMS is not cryptographically authenticated; set RESTIC_SHA256 or RESTIC_GPG_KEYRING to pin or verify the release")
+			keyring, err = parseOpenPGPKeyRing(resticReleasePublicKey)
+		}
+		if err != nil {
+			return err
+		}
+		fmt.Println("==> Verifying SHA256SUMS PGP signature")
+		if err := verifyPGPSignature(keyring, sums, sig); err != nil {
+			return err
 		}
 		fmt.Println("==> Verifying SHA256 checksum")
 		if err := verifySHA256(compressed, sums, asset); err != nil {
@@ -315,28 +326,63 @@ func verifySHA256Hex(data []byte, expectedHex, name string) error {
 	return nil
 }
 
-func verifyGPGSignature(ctx context.Context, keyringPath string, sums, sig []byte) error {
-	gpgvPath, err := exec.LookPath("gpgv")
-	if err != nil {
-		return fmt.Errorf("RESTIC_GPG_KEYRING requires gpgv in PATH: %w", err)
+func parseOpenPGPKeyRing(data []byte) (openpgp.EntityList, error) {
+	if keyring, err := openpgp.ReadArmoredKeyRing(bytes.NewReader(data)); err == nil && len(keyring) > 0 {
+		return keyring, nil
 	}
-	tmpDir, err := os.MkdirTemp("", "restic-gpg-*")
+	keyring, err := openpgp.ReadKeyRing(bytes.NewReader(data))
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("invalid OpenPGP keyring: %w", err)
 	}
-	defer os.RemoveAll(tmpDir)
+	if len(keyring) == 0 {
+		return nil, errors.New("invalid OpenPGP keyring: no keys found")
+	}
+	return keyring, nil
+}
 
-	sumsPath := filepath.Join(tmpDir, "SHA256SUMS")
-	sigPath := filepath.Join(tmpDir, "SHA256SUMS.asc")
-	if err := os.WriteFile(sumsPath, sums, 0o600); err != nil {
-		return err
-	}
-	if err := os.WriteFile(sigPath, sig, 0o600); err != nil {
-		return err
-	}
-	out, err := exec.CommandContext(ctx, gpgvPath, "--keyring", keyringPath, "--", sigPath, sumsPath).CombinedOutput()
+func loadKeyringFile(path string, euid int) (openpgp.EntityList, error) {
+	absPath, err := filepath.Abs(path)
 	if err != nil {
-		return fmt.Errorf("GPG signature verification failed: %w (%s)", err, strings.TrimSpace(string(out)))
+		return nil, err
+	}
+	if err := checkSafeDirTree(filepath.Dir(absPath), euid); err != nil {
+		return nil, fmt.Errorf("RESTIC_GPG_KEYRING %s: %w", path, err)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("RESTIC_GPG_KEYRING %s: must not be a symlink", path)
+		}
+		return nil, fmt.Errorf("RESTIC_GPG_KEYRING %s: %w", path, err)
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("RESTIC_GPG_KEYRING %s: %w", path, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("RESTIC_GPG_KEYRING %s: must be a regular file", path)
+	}
+	if perm := fi.Mode().Perm(); perm&0o022 != 0 {
+		return nil, fmt.Errorf("RESTIC_GPG_KEYRING %s has insecure writable permissions %04o", path, perm)
+	}
+	if err := checkSafeOwner(path, fi, euid); err != nil {
+		return nil, fmt.Errorf("RESTIC_GPG_KEYRING %s: %w", path, err)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxMetadataBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("RESTIC_GPG_KEYRING %s: %w", path, err)
+	}
+	if int64(len(data)) > maxMetadataBytes {
+		return nil, fmt.Errorf("RESTIC_GPG_KEYRING %s exceeds %d bytes", path, maxMetadataBytes)
+	}
+	return parseOpenPGPKeyRing(data)
+}
+
+func verifyPGPSignature(keyring openpgp.EntityList, sums, sig []byte) error {
+	if _, err := openpgp.CheckArmoredDetachedSignature(keyring, bytes.NewReader(sums), bytes.NewReader(sig), nil); err != nil {
+		return fmt.Errorf("PGP signature verification failed: %w", err)
 	}
 	return nil
 }
